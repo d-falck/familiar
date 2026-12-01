@@ -142,6 +142,22 @@ REFUSAL_FALLBACK = (
     "thread — try rephrasing, or start a fresh topic if it keeps happening."
 )
 
+# Shared guard for every proactive path that might say "X is waiting on you /
+# want me to draft a reply". 30 Nov 2026: triage flagged Alex Haynes' Sunday
+# email as unanswered and offered a draft, but Damon had replied 8 hours
+# earlier ("i already replied didn't you see???"). The inbox label alone is
+# not proof that the ball is in his court.
+REPLY_CHECK = (
+    "Before you flag any email as waiting on a reply from Damon, or offer to "
+    "draft one, open the thread (GMAIL_FETCH_MESSAGE_BY_THREAD_ID) and read "
+    "the newest message. If the newest message is FROM Damon (SENT label), or "
+    "he has sent anything in the thread since the one you are about to "
+    "flag, it is not waiting on him: say nothing about it. Search the Sent "
+    "folder for the sender/subject if the thread view is unclear. If the "
+    "check fails or is ambiguous, stay silent rather than guess. Same rule "
+    "for calendar offers: query first, then speak."
+)
+
 # The once-daily morning nudge fired by the scheduler. Kept deliberately tight:
 # Damon is overwhelmed and wants a short nudge, not a wall of text. Iterate on
 # this over time.
@@ -158,6 +174,7 @@ TRIAGE_INSTRUCTION = (
     "newsletters, receipts, routine noise; (d) anything already flagged on a "
     "previous day. He has repeatedly called routine morning nudges noise, so "
     "when in doubt, stay silent.\n\n"
+    f"{REPLY_CHECK}\n\n"
     f"{SILENCE_INSTRUCTION}"
 )
 
@@ -1108,6 +1125,7 @@ async def _run_scheduler(
                     f"(per the travel rules in memory), or a genuine same-day "
                     f"deadline with real cost. Otherwise stay silent.\n\n"
                     f"{TRAVEL_BAR}\n\n"
+                    f"{REPLY_CHECK}\n\n"
                     f"{SILENCE_INSTRUCTION}"
                 )
             ratings = feedback.recent_summary() if feedback is not None else ""
