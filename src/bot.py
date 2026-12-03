@@ -1055,6 +1055,25 @@ TRAVEL_BAR = (
     "details back to him. If it is borderline, stay silent."
 )
 
+# 3 Dec 2026: the Heathrow reminder said "leave ~16:00" when Damon had meetings
+# until 16:50 and had blocked "Travelling" from 17:00. The check only read
+# Private + Public; his Inherent work meetings and the 'Travelling (neurips)'
+# block live on the Inherent mirror calendar. Always read all three.
+TRAVEL_CALENDAR = (
+    "Before ANY departure reminder, list today's events (and the evening's) "
+    "on ALL THREE of his calendars via GOOGLECALENDAR_FIND_EVENT: Private "
+    "(damon.falck@gmail.com), Public "
+    "(6781bde4ccd0ecb920293863c5e5b77ae1da7e8bb868b770d8a0cf5ec42abb04@group."
+    "calendar.google.com) and 'Inherent mirror' "
+    "(22d9bd22a99ec325935e270faeac8f0ebc0c843d93c9042ba0eda44f40a19c5c@group."
+    "calendar.google.com, work meetings and his 'Travelling' blocks). If he "
+    "has blocked 'Travelling' / 'travel' / 'download stuff for plane' time, "
+    "that start time IS his departure time: build the reminder around it "
+    "(journey length + arrival buffer) and never suggest leaving earlier than "
+    "he is free. If you cannot reconcile the suggested leave time with his "
+    "meetings, stay silent rather than guess."
+)
+
 
 async def _run_scheduler(
     *,
@@ -1125,6 +1144,7 @@ async def _run_scheduler(
                     f"(per the travel rules in memory), or a genuine same-day "
                     f"deadline with real cost. Otherwise stay silent.\n\n"
                     f"{TRAVEL_BAR}\n\n"
+                    f"{TRAVEL_CALENDAR}\n\n"
                     f"{REPLY_CHECK}\n\n"
                     f"{SILENCE_INSTRUCTION}"
                 )
