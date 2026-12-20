@@ -326,15 +326,41 @@ async def _send_daily_finance_digest(
         if not final_attempt:
             log.info("finance digest deferred: %s", message)
             return False
-        if so_far:
+        from datetime import date as _date
+
+        raw = message
+        m = re.search(r"feed syncs to (\d{4}-\d{2}-\d{2})", raw)
+        latest = _date.fromisoformat(m.group(1)) if m else None
+        lag_days = (_date.fromisoformat(report_date) - latest).days if latest else None
+        if latest is not None and lag_days >= 2:
+            # A real stall, not the usual one-day sync lag. Say so ONCE per
+            # episode (keyed on the last synced date, which can't repeat) and
+            # then stay quiet; digests resume on their own. The 2026-11-28 →
+            # 2026-12-20 stall produced ~40 near-identical "nothing synced"
+            # posts before this guard existed.
+            marker = f"Bank feed stalled since {latest.day} {latest:%b}"
+            if history.has_assistant_prefix(
+                FINANCE_DIGEST_CHAT_ID,
+                marker,
+                thread_id=FINANCE_DIGEST_THREAD_ID,
+                since=time.time() - 90 * 86400,
+            ):
+                log.info("finance digest: stall already announced (%s)", marker)
+                return True
             message = (
-                f"{header.rstrip(':')}: nothing has synced from the bank feed "
-                "yet. The 07:00 digest will have the day."
+                f"{marker}: Emma hasn't sent anything newer than that. Spend "
+                "digests are paused and resume on their own once it syncs; "
+                "I won't post about it again. If it doesn't recover, open Emma "
+                "and reconnect Monzo/Amex (bank consent can lapse)."
             )
+        elif so_far:
+            # Ordinary lag: the 07:00 digest will cover the day. Not worth a post.
+            log.info("evening digest skipped, feed hasn't synced the day: %s", raw)
+            return True
         else:
             message = (
                 f"No spend digest for {header.rstrip(':')} — the Emma feed hasn't "
-                f"synced that day yet ({message.lstrip('! ')})."
+                f"synced that day yet ({raw.lstrip('! ')})."
             )
     history.add_assistant(
         FINANCE_DIGEST_CHAT_ID, message, thread_id=FINANCE_DIGEST_THREAD_ID

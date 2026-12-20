@@ -103,16 +103,45 @@ class FinanceDigestTest(unittest.TestCase):
         spawn.assert_not_awaited()
         sent.assert_not_awaited()
 
-    def test_evening_digest_with_nothing_synced_posts_one_line(self):
+    def test_evening_digest_with_ordinary_lag_is_silent(self):
+        # One day behind is the normal Emma lag; the 07:00 digest covers it.
         ok, _, sent = self._run(
             "!! no data for 2026-11-09; feed syncs to 2026-11-08",
             final=True,
             so_far=True,
         )
         self.assertTrue(ok)
+        sent.assert_not_awaited()
+
+    STALL = "!! no data for 2026-11-09; feed syncs to 2026-11-05"
+
+    def test_real_stall_is_announced_once_then_silent(self):
+        ok, _, sent = self._run(self.STALL, final=True)
+        self.assertTrue(ok)
+        sent.assert_awaited_once()
         text = sent.await_args.kwargs["text"]
-        self.assertTrue(text.startswith("Mon 9 Nov so far:"))
-        self.assertNotIn("!!", text)
+        self.assertTrue(text.startswith("Bank feed stalled since 5 Nov"))
+        # Every later digest in the same episode (morning or evening) is quiet.
+        for so_far in (False, True):
+            ok, _, sent = self._run(self.STALL, final=True, so_far=so_far)
+            self.assertTrue(ok)
+            sent.assert_not_awaited()
+
+    def test_stall_during_retry_window_still_defers(self):
+        ok, _, sent = self._run(self.STALL, final=False)
+        self.assertFalse(ok)
+        sent.assert_not_awaited()
+
+    def test_new_stall_after_recovery_is_announced_again(self):
+        self._run(self.STALL, final=True)
+        ok, _, sent = self._run(
+            "!! no data for 2026-11-09; feed syncs to 2026-11-06", final=True
+        )
+        self.assertTrue(ok)
+        sent.assert_awaited_once()
+        self.assertTrue(
+            sent.await_args.kwargs["text"].startswith("Bank feed stalled since 6 Nov")
+        )
 
     def test_midnight_digest_covers_the_day_that_just_ended(self):
         from datetime import datetime
