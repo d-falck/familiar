@@ -1247,7 +1247,7 @@ async def _run() -> None:
 
     default_backend = os.environ.get("AGENT_BACKEND", "claude").lower()
     default_model = (
-        os.environ.get("CODEX_MODEL", "gpt-5.6-sol")
+        os.environ.get("CODEX_MODEL", "gpt-6.2-sol")
         if default_backend == "codex"
         else os.environ.get("ANTHROPIC_MODEL", "claude-fable-5-1")
     )

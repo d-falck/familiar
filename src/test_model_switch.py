@@ -33,6 +33,12 @@ class ResolveTests(unittest.TestCase):
             ("fable", "claude-fable-5-1"),
             ("opus5", "claude-opus-5"),
             ("haiku4.5", "claude-haiku-4-5"),
+            ("sol", "gpt-6.2-sol"),
+            ("astra", "gpt-6.3-astra"),
+            ("terra", "gpt-6.1-terra"),
+            ("luna", "gpt-6-luna"),
+            ("codex", "gpt-6.2-sol"),
+            ("gpt5.6", "gpt-5.6-sol"),
         ):
             with self.subTest(alias=alias):
                 self.assertEqual(model_switch.resolve([alias])[1], expected)

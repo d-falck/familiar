@@ -47,8 +47,15 @@ ALIASES: dict[str, tuple[str, str]] = {
     "sonnet4.6": ("claude", "claude-sonnet-4-6"),
     "haiku5.5": ("claude", "claude-haiku-5-5"),
     "haiku4.5": ("claude", "claude-haiku-4-5"),
-    "codex": ("codex", "gpt-5.6-sol"),
-    "gpt": ("codex", "gpt-5.6-sol"),
+    # OpenAI (Codex backend). Same rule: family aliases track the newest of
+    # each tier. Verified live against /v1/models + a real `codex exec` turn.
+    "sol": ("codex", "gpt-6.2-sol"),
+    "astra": ("codex", "gpt-6.3-astra"),
+    "terra": ("codex", "gpt-6.1-terra"),
+    "luna": ("codex", "gpt-6-luna"),
+    "codex": ("codex", "gpt-6.2-sol"),
+    "gpt": ("codex", "gpt-6.2-sol"),
+    "gpt5.6": ("codex", "gpt-5.6-sol"),
 }
 
 # Shown next to each alias by `/model`, so the choice is informed rather than a
@@ -57,7 +64,7 @@ ALIASES: dict[str, tuple[str, str]] = {
 # Keep terse — this renders in a chat message.
 NOTES: dict[str, str] = {
     "fable": "$10/$50 — top reasoning + long-horizon agentic, own quota pool",
-    "opus": "deploy default — $4/$20, long agentic coding and knowledge work",
+    "opus": "$4/$20 — long agentic coding and knowledge work",
     "sonnet": "$2/$10 — best speed/intelligence mix, fine for routine turns",
     "haiku": "$0.10/$0.50 — cheapest by far, simple high-volume tasks",
     "opus5": "previous Opus — $5/$25, so pricier *and* weaker than 5.5",
@@ -66,15 +73,21 @@ NOTES: dict[str, str] = {
     "mythos": "gated access — may fail",
     "sonnet5": "previous Sonnet — same $2/$10",
     "haiku4.5": "previous Haiku — $1/$5, and 200K context (rest are 1M)",
-    "codex": "different provider entirely (GPT-5.6 Sol)",
+    "sol": "OpenAI default — $2/$10 ($0.10 cached), everyday agent work",
+    "astra": "OpenAI flagship — $8/$40, hardest tasks (4x Sol)",
+    "terra": "OpenAI — $1/$5, fast and efficient",
+    "luna": "OpenAI — $0.10/$0.50, cheapest, simple high-volume tasks",
+    "gpt5.6": "previous OpenAI generation (GPT-5.6 Sol)",
 }
 
 # The shortlist `/model` puts in front of a human; the rest stay reachable by
 # name without cluttering the message. Exact-synonym aliases (`opus5.5`,
 # `fable5.1`, `sonnet5.5`, `haiku5.5`, `gpt`) are deliberately omitted from
 # both.
-PRIMARY_ALIASES = ("opus", "fable", "sonnet", "haiku", "codex")
-OLDER_ALIASES = ("opus5", "opus4.8", "fable5", "sonnet5", "haiku4.5", "mythos")
+PRIMARY_ALIASES = ("sol", "astra", "terra", "luna", "opus", "fable", "sonnet", "haiku")
+OLDER_ALIASES = (
+    "opus5", "opus4.8", "fable5", "sonnet5", "haiku4.5", "mythos", "gpt5.6",
+)
 
 BACKENDS = ("claude", "codex")
 
@@ -132,7 +145,7 @@ def resolve(args: list[str]) -> tuple[str, str]:
 # Order to fall back through when suggesting a way out of a usage limit. Opus
 # and Fable first because they draw on separate quota pools, so they rescue
 # each other; then cheaper models, then a different provider entirely.
-_FALLBACK_ORDER = ("opus", "fable", "sonnet", "codex", "haiku")
+_FALLBACK_ORDER = ("opus", "fable", "sonnet", "sol", "haiku")
 
 
 def suggest_alternative(current_model: str | None) -> str:

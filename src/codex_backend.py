@@ -7,6 +7,13 @@ writes its final message to a file via --output-last-message.
 
 Auth: uses OPENAI_API_KEY from the environment (no ChatGPT login present in
 the container, so Codex falls back to the API key automatically).
+
+Parity with the Claude backend (checked live, codex-cli 0.179):
+  * photos: `[attached image: <path>]` markers in recent messages are passed
+    as `-i <path>` (Codex has no Read tool, so a bare path is invisible to it).
+  * web search: `web_search = "live"` in the per-run config.toml.
+  * cancellation: an interrupted turn (INTERRUPT_ON_SEND) kills the codex
+    subprocess; otherwise it keeps running --yolo after the turn is dropped.
 """
 
 from __future__ import annotations
@@ -15,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -27,6 +35,26 @@ log = logging.getLogger(__name__)
 # See claude_backend for rationale: must clear the longest legitimate silent
 # gap (a single multi-minute tool call), not just normal token latency.
 IDLE_TIMEOUT_SECONDS = int(os.environ.get("AGENT_IDLE_TIMEOUT_SECONDS", "300"))
+
+
+_IMAGE_MARKER_RE = re.compile(r"\[attached image: ([^\]\n]+)\]")
+# Only look at the tail of the transcript: older photos were already dealt with.
+_IMAGE_SCAN_MESSAGES = 6
+_MAX_IMAGES = 4
+
+
+def _recent_image_paths(messages: list[dict]) -> list[str]:
+    """Existing image files referenced by the newest messages, oldest first."""
+    found: list[str] = []
+    for msg in messages[-_IMAGE_SCAN_MESSAGES:]:
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue
+        for match in _IMAGE_MARKER_RE.finditer(content):
+            path = match.group(1).strip()
+            if path not in found and Path(path).is_file():
+                found.append(path)
+    return found[-_MAX_IMAGES:]
 
 
 def _toml_str(value: str) -> str:
@@ -42,7 +70,9 @@ def _write_codex_home(mcp_servers: dict) -> str:
     base = os.environ.get("CODEX_HOME_BASE") or tempfile.gettempdir()
     Path(base).mkdir(parents=True, exist_ok=True)
     home = tempfile.mkdtemp(prefix="codex-home-", dir=base)
-    lines: list[str] = []
+    # Top-level keys must precede any [table]. Live web search replaces the
+    # WebSearch tool the Claude backend has.
+    lines: list[str] = ['web_search = "live"', ""]
     for name, spec in mcp_servers.items():
         url = spec.get("url")
         if not url:
@@ -116,6 +146,7 @@ async def run(
     try:
         return await _run_proc(
             full_prompt, model, final_file, workdir, env,
+            images=_recent_image_paths(messages),
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
         )
     finally:
@@ -124,10 +155,14 @@ async def run(
 
 async def _run_proc(
     full_prompt, model, final_file, workdir, env,
-    *, on_tool_use, on_text, on_thinking,
+    *, images=(), on_tool_use, on_text, on_thinking,
 ) -> str:
+    image_args: list[str] = []
+    for image in images:
+        image_args += ["-i", image]
     proc = await asyncio.create_subprocess_exec(
         "codex", "exec", "--json", "--yolo",
+        *image_args,
         "-m", model,
         "--output-last-message", str(final_file),
         "-",
@@ -137,6 +172,23 @@ async def _run_proc(
         stderr=asyncio.subprocess.PIPE,
         env=env,
     )
+    try:
+        return await _drive_proc(
+            proc, full_prompt, final_file,
+            on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
+        )
+    except BaseException:
+        # CancelledError (interrupt-on-send), the idle-timeout RuntimeError,
+        # anything: never leave a --yolo agent running with nobody listening.
+        if proc.returncode is None:
+            proc.kill()
+        raise
+
+
+async def _drive_proc(
+    proc, full_prompt, final_file,
+    *, on_tool_use, on_text, on_thinking,
+) -> str:
     proc.stdin.write(full_prompt.encode())
     await proc.stdin.drain()
     proc.stdin.close()
