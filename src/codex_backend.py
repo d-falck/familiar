@@ -61,7 +61,7 @@ def _toml_str(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _write_codex_home(mcp_servers: dict) -> str:
+def _write_codex_home(mcp_servers: dict, persistent_home: Path | None = None) -> str:
     """Write a throwaway CODEX_HOME/config.toml wiring up the MCP servers as
     remote streamable-HTTP servers with their auth headers. Returns the dir.
     """
@@ -84,7 +84,10 @@ def _write_codex_home(mcp_servers: dict) -> str:
             pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in headers.items())
             lines.append(f"http_headers = {{ {pairs} }}")
         lines.append("")
-    Path(home, "config.toml").write_text("\n".join(lines))
+    config_home = persistent_home or Path(home)
+    with tempfile.NamedTemporaryFile(mode="w", dir=config_home, delete=False) as config:
+        config.write("\n".join(lines))
+    Path(config.name).replace(config_home / "config.toml")
     return home
 
 
@@ -128,19 +131,25 @@ async def run(
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> str:
-    if not os.environ.get("OPENAI_API_KEY"):
+    login_home = Path(os.environ.get("CODEX_CHATGPT_HOME", "/data/iris-codex-login"))
+    subscription = (login_home / "auth.json").is_file()
+    if not subscription and not os.environ.get("OPENAI_API_KEY"):
         raise RuntimeError(
             "AGENT_BACKEND=codex but OPENAI_API_KEY is unset — "
             "`fly secrets set OPENAI_API_KEY=sk-...`"
         )
-    codex_home = _write_codex_home(mcp_servers)
+    codex_home = _write_codex_home(mcp_servers, login_home if subscription else None)
     final_file = Path(codex_home, "final.txt")
     full_prompt = f"{system_prompt}\n\n{render_transcript(messages)}"
 
     # `codex exec` reads CODEX_API_KEY (its exec-only inline auth var) for
     # headless API-key auth; plain OPENAI_API_KEY is not picked up here.
     env = {**os.environ, "CODEX_HOME": codex_home}
-    if os.environ.get("OPENAI_API_KEY"):
+    if subscription:
+        env["CODEX_HOME"] = str(login_home)
+        env.pop("CODEX_API_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
+    else:
         env["CODEX_API_KEY"] = os.environ["OPENAI_API_KEY"]
 
     try:
