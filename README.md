@@ -193,6 +193,51 @@ fly deploy
 
 Long-polling means no public ports — Fly will run the machine without HTTP services.
 
+## When she goes silent
+
+She can be completely silent while the health endpoint answers `ok` and
+Telegram polling keeps running, because the HTTP route and the poller share a
+process with the turn loop. "Health is ok" proves almost nothing.
+
+Check the data volume first:
+
+```
+flyctl ssh console -a iris-familiar -C "/bin/sh -c 'df -h /data'"
+```
+
+A full volume silences her without a single error line. The history write
+that marks a Telegram update handled fails, so turns neither complete nor
+error, and nothing is ever sent. This happened over 20–23 December 2026.
+
+The usual culprit is abandoned `codex-home-*` directories: each Codex run
+unpacks ~110MB of helper binaries into its own `CODEX_HOME` on the volume
+(Codex refuses to create them under `/tmp`), removed only when the run
+unwinds, so every hung or killed turn leaves one. They are throwaway scratch
+dirs — deleting any older than the current boot is always safe:
+
+```
+flyctl ssh console -a iris-familiar -C "/bin/sh -c \
+  'find /data -maxdepth 1 -type d -name codex-home-\* -mmin +360 -exec rm -rf {} +'"
+```
+
+Then restart to clear any wedged turn, and grow the volume if it is tight:
+
+```
+flyctl machine restart <machine-id> -a iris-familiar
+flyctl volumes extend <full-volume-id> -a iris-familiar -s 3
+```
+
+`volumes extend` needs the full volume id from `flyctl volumes list`, not the
+truncated form `flyctl status` prints. It grows the filesystem online, with
+no restart and no data loss.
+
+The **Diagnose Iris** workflow does the read-only half of this from a phone:
+machine count, log level counts, allowlisted turn-loop lines, process start
+times (a `codex` process older than the current boot is a hung turn) and the
+volume breakdown. Its log output is filtered by an allowlist, never a
+denylist, because her INFO lines carry message bodies and a denylist once
+leaked a bot token into a CI log.
+
 ## Notes
 
 - **History model**: every group message is persisted, even ones that don't mention the bot. When the bot is mentioned, the full chat is replayed as a transcript prompt. With the 1M-context Opus model, compaction isn't needed for v1. If/when it is, add the `compact-2026-01-12` beta.
