@@ -104,6 +104,11 @@ jobs:
           ls -la /data/iris-codex-login/auth.json 2>/dev/null || echo "no auth.json";
           echo "--- memory size (bytes) ---"; wc -c /data/memory.md 2>/dev/null;
           echo "--- disk ---"; df -h /data | tail -1;
+          echo "--- biggest things on the volume (MB) ---";
+          du -sm /data/* 2>/dev/null | sort -rn | head -25;
+          echo "--- total in stale codex homes (MB) ---";
+          du -scm /data/codex-home-* 2>/dev/null | tail -1;
+          echo "--- attachment count ---"; ls /data/attachments 2>/dev/null | wc -l;
           echo "--- codex cli ---"; codex --version 2>&1 | head -2;
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || \
