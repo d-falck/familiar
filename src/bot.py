@@ -26,6 +26,7 @@ from telegram.ext import (
     filters,
 )
 
+import codex_backend
 import context_window
 import control_centre
 import fast_path
@@ -1275,6 +1276,18 @@ async def _run() -> None:
         model,
         default_backend,
         default_model,
+    )
+
+    # A turn that hangs or is killed leaves its CODEX_HOME (~110MB) on the
+    # volume. Thirty of them filled it in prod and she went silent for three
+    # days, because a full volume stops the history write that marks an
+    # update handled: turns then neither complete nor fail. Sweep what the
+    # last run left behind, and say how much room is left.
+    swept = codex_backend.sweep_stale_homes()
+    log.info(
+        "data volume %dMB free (swept %d stale codex home(s))",
+        codex_backend.free_mb(),
+        swept,
     )
 
     respond_cfg = {
