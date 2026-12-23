@@ -26,6 +26,10 @@ on:
         description: "Grow the data volume to this many GB (blank = leave alone)"
         required: false
         default: ""
+      restart:
+        description: "Restart the machine (clears a wedged turn): true/false"
+        required: false
+        default: "false"
       inside:
         description: "Also look inside the machine (read-only): true/false"
         required: false
@@ -153,5 +157,18 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           flyctl volumes list -a iris-familiar
-          flyctl volumes extend vol_vjyk9xxp95j9 -a iris-familiar -s "${{ inputs.extend_gb }}" --yes
+          flyctl volumes extend vol_vjyk9xxp95j90gpv -a iris-familiar -s "${{ inputs.extend_gb }}" --yes
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'df -h /data | tail -1'" || true
+
+      # A turn can hang with no timeout covering it, leaving a codex process
+      # alive and the chat silent. Only a restart clears that. Telegram
+      # redelivers updates that were never marked handled, so a backlog of
+      # replies can arrive at once afterwards.
+      - name: Restart the machine
+        if: ${{ inputs.restart == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl machine restart 86763ebe096068 -a iris-familiar
+          sleep 20
+          flyctl status -a iris-familiar
