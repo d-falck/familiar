@@ -18,6 +18,10 @@ on:
         description: "How many filtered failure lines to show"
         required: false
         default: "150"
+      inside:
+        description: "Also look inside the machine (read-only): true/false"
+        required: false
+        default: "false"
 
 jobs:
   diagnose:
@@ -73,3 +77,34 @@ jobs:
           tail -1 logs.txt | cut -c1-30 || true
           echo "::endgroup::"
 
+
+      # Read-only look inside the running machine. Nothing here writes, kills
+      # or restarts anything. It prints process names and start times (never
+      # full command lines), file names and sizes under the data volume, and
+      # the persisted model override — no message bodies, no env vars, no
+      # file contents other than the override's model name.
+      - name: Inside the machine (processes, data volume)
+        if: ${{ inputs.inside == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          probe='
+          echo "--- uptime ---"; cat /proc/uptime | cut -d" " -f1;
+          echo "--- processes (start time, name) ---";
+          for d in /proc/[0-9]*; do
+            c=$(cat "$d/comm" 2>/dev/null) || continue;
+            t=$(stat -c %y "$d" 2>/dev/null | cut -c1-19);
+            echo "$t  $c";
+          done | sort;
+          echo "--- data volume ---"; ls -la /data 2>/dev/null | head -40;
+          echo "--- leftover codex homes (one per turn that never unwound) ---";
+          ls -d /data/codex-home-* 2>/dev/null | wc -l;
+          echo "--- persisted model override ---"; cat /data/model_override.json 2>/dev/null;
+          echo "--- chatgpt sign-in present? ---";
+          ls -la /data/iris-codex-login/auth.json 2>/dev/null || echo "no auth.json";
+          echo "--- memory size (bytes) ---"; wc -c /data/memory.md 2>/dev/null;
+          echo "--- disk ---"; df -h /data | tail -1;
+          echo "--- codex cli ---"; codex --version 2>&1 | head -2;
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || \
+            echo "::warning::ssh console unavailable (the deploy token may not grant ssh)"
