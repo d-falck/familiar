@@ -18,6 +18,14 @@ on:
         description: "How many filtered failure lines to show"
         required: false
         default: "150"
+      cleanup:
+        description: "Delete orphaned codex-home-* scratch dirs (no user data): true/false"
+        required: false
+        default: "false"
+      extend_gb:
+        description: "Grow the data volume to this many GB (blank = leave alone)"
+        required: false
+        default: ""
       inside:
         description: "Also look inside the machine (read-only): true/false"
         required: false
@@ -113,3 +121,37 @@ jobs:
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || \
             echo "::warning::ssh console unavailable (the deploy token may not grant ssh)"
+
+      # Reclaims the throwaway CODEX_HOME directories left behind by turns
+      # that never unwound. Each holds ~110MB of Codex helper binaries and
+      # nothing else; they live on the volume only because Codex refuses to
+      # create them under /tmp. Only directories older than the current boot
+      # are touched, so a live turn's own home is never removed. No history,
+      # memory, attachment or checkout is touched.
+      - name: Reclaim orphaned codex scratch dirs
+        if: ${{ inputs.cleanup == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          sweep='
+          echo "--- before ---"; df -h /data | tail -1;
+          echo "--- candidates (older than this boot) ---";
+          find /data -maxdepth 1 -type d -name "codex-home-*" ! -newermt "2026-12-21" | wc -l;
+          find /data -maxdepth 1 -type d -name "codex-home-*" ! -newermt "2026-12-21" -exec rm -rf {} +;
+          echo "--- after ---"; df -h /data | tail -1;
+          echo "--- remaining codex homes ---";
+          ls -d /data/codex-home-* 2>/dev/null | wc -l;
+          echo "--- data still present ---";
+          ls -la /data/history.sqlite /data/memory.md /data/model_override.json 2>&1;
+          ls /data/attachments 2>/dev/null | wc -l;
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$sweep'"
+
+      - name: Grow the data volume
+        if: ${{ inputs.extend_gb != '' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl volumes list -a iris-familiar
+          flyctl volumes extend vol_vjyk9xxp95j9 -a iris-familiar -s "${{ inputs.extend_gb }}" --yes
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'df -h /data | tail -1'" || true
