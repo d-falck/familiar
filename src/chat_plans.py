@@ -38,10 +38,9 @@ Ignore past plans, cancellations, hypotheticals, calendar notifications, and unr
 Return null if uncertain. Otherwise return only JSON with these keys:
 {"title":"short event description including relevant first names","day":"YYYY-MM-DD",
 "start":"HH:MM or empty","end":"HH:MM or empty","place":"explicit venue or empty",
-"public":false,"accept":0,"evidence":1,"date_quote":"exact date words from evidence",
+"accept":0,"evidence":1,"date_quote":"exact date words from evidence",
 "sole":false}
 accept is the index of Damon's actual acceptance. evidence indexes a message containing the date.
-Use public=true for ordinary social or work events, false for personal or sensitive matters.
 Use sole=true only for a confirmed booking sent directly to Damon. Never invent a time or location.
 An agreed day without a time is fine. If only a start was agreed leave end empty.
 """
@@ -180,7 +179,6 @@ def record(client, state, key, stamp, messages, source, now):
     if not title or not re.fullmatch(r"[\w ’'&(),.\-]+", title):
         return
     place = plan["place"][:160]
-    calendar = PUBLIC if plan["public"] is True else "primary"
     start = plan["start"]
     end = plan["end"]
     if start:
@@ -225,7 +223,7 @@ def record(client, state, key, stamp, messages, source, now):
                       summary=title, location=place, transparency="opaque", send_updates="none")
         action = "Updated"
     else:
-        result = call(client, "GOOGLECALENDAR_CREATE_EVENT", calendar_id=calendar, summary=title,
+        result = call(client, "GOOGLECALENDAR_CREATE_EVENT", calendar_id="primary", summary=title,
                       location=place, timezone="Europe/London", create_meeting_room=False,
                       exclude_organizer=True, send_updates="none", **times,
                       transparency="opaque" if start else "transparent",
@@ -237,7 +235,8 @@ def record(client, state, key, stamp, messages, source, now):
     observed = datetime.fromisoformat(actual) if start else date.fromisoformat(actual)
     if not saved.get("id") or saved.get("attendees") or observed != expected:
         raise ValueError("Unexpected calendar response")
-    note = f"{action} {title} on {day:%a %d %b}, {detail}."
+    destination = "Public" if match and cal == PUBLIC else "Private"
+    note = f"{action} {title} on {destination} for {day:%a %d %b}, {detail}."
     if place:
         note += f" {place}."
     if clashes:
