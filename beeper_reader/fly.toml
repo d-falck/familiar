@@ -1,0 +1,14 @@
+app = "iris-beeper"
+primary_region = "lhr"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[mounts]
+  source = "beeper_data"
+  destination = "/root/.config"
+
+[[vm]]
+  memory = "2gb"
+  cpu_kind = "shared"
+  cpus = 2

@@ -1,0 +1,16 @@
+{
+  "id": "server",
+  "type": "server",
+  "name": "server",
+  "baseURL": "http://127.0.0.1:23374",
+  "managed": true,
+  "dataDir": "/root/.beeper/profiles/server/server",
+  "profile": "server",
+  "runtime": {
+    "install": "server",
+    "dataDir": "/root/.beeper/profiles/server/server",
+    "port": 23374
+  },
+  "serverEnv": "production",
+  "port": 23374
+}
