@@ -213,12 +213,43 @@ async def run(
     else:
         env["CODEX_API_KEY"] = os.environ["OPENAI_API_KEY"]
 
+    images = _recent_image_paths(messages)
     try:
-        return await _run_proc(
-            full_prompt, model, final_file, workdir, env,
-            images=_recent_image_paths(messages),
-            on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
-        )
+        try:
+            return await _run_proc(
+                full_prompt, model, final_file, workdir, env,
+                images=images,
+                on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
+            )
+        except RuntimeError:
+            # A ChatGPT sign-in can stop working while its auth.json sits there
+            # looking fine — that is what happened on 20 December, and because
+            # the subscription branch pops the API key there was nothing behind
+            # it: every turn failed for five days. Treat the sign-in as a
+            # preference, not a commitment. Only a RuntimeError retries;
+            # CancelledError is interrupt-on-send and must stay cancelled.
+            if not (subscription and os.environ.get("OPENAI_API_KEY")):
+                raise
+            log.exception("codex failed on the chatgpt sign-in; retrying on the api key")
+            # The subscription run put config.toml in the login home, so the
+            # throwaway home has none: reuse it as-is and she would lose every
+            # MCP tool on the fallback. Write a configured home instead.
+            key_home = _write_codex_home(mcp_servers)
+            key_env = {
+                **os.environ,
+                "CODEX_HOME": key_home,
+                "CODEX_API_KEY": os.environ["OPENAI_API_KEY"],
+            }
+            try:
+                return await _run_proc(
+                    full_prompt, model, Path(key_home, "final.txt"), workdir,
+                    key_env,
+                    images=images,
+                    on_tool_use=on_tool_use, on_text=on_text,
+                    on_thinking=on_thinking,
+                )
+            finally:
+                shutil.rmtree(key_home, ignore_errors=True)
     finally:
         shutil.rmtree(codex_home, ignore_errors=True)
 
