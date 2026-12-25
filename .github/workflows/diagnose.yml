@@ -50,6 +50,10 @@ on:
         description: "Move the dead ChatGPT sign-in aside so the API key is used: true/false"
         required: false
         default: "false"
+      probe_claude:
+        description: "Check the Claude backend escape hatch works: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -365,3 +369,37 @@ jobs:
           cd /; rm -rf "$w";
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$fix'"
+
+      # Her own failure message tells Damon to use /model opus, so that route
+      # must actually work. The app runs under uv, so the SDK and its bundled
+      # CLI live in the venv, not on the root shell PATH -- a bare `claude`
+      # exiting 127 proves nothing. Check as the app does. Exit codes and
+      # byte counts only; no prompt or reply is printed.
+      - name: Does the claude escape hatch work
+        if: ${{ inputs.probe_claude == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          probe='
+          cd /app 2>/dev/null || cd /;
+          echo "--- app dir ---"; pwd;
+          echo "--- sdk import under the app venv ---";
+          uv run python -c "import claude_agent_sdk; print(\"import ok\")" 2>&1 | tail -2;
+          echo "--- is an anthropic credential present (names only) ---";
+          printenv | cut -d= -f1 | grep -iE "anthropic|claude" | sort;
+          echo "--- one real turn through her claude backend (exit code only) ---";
+          uv run python -c "
+import asyncio, sys
+sys.path.insert(0, \"src\")
+import claude_backend
+async def main():
+    out = await claude_backend.run(
+        [{\"role\": \"user\", \"content\": \"reply with the single word ok\"}],
+        system_prompt=\"Reply with one word.\",
+        model=\"claude-opus-5-5\", mcp_servers={}, max_turns=2,
+    )
+    print(\"reply_chars=\" + str(len(out or \"\")))
+asyncio.run(main())
+" 2>&1 | tail -3;
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
