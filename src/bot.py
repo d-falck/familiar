@@ -100,6 +100,29 @@ def _model_switch_hint(current_model: str | None = None) -> str:
 _is_limit_message = is_limit_message
 
 
+# Interrupt-on-send used to treat EVERY new message as "scrap that and
+# re-plan", which is right for a correction and wrong for anything else: a
+# 62-minute triage was destroyed by the word "sup". Matching the safe phrases
+# instead is a losing game — the allowlist cannot cover "yo", "?" or a brand
+# new request, and anything it misses kills the job. So match the small,
+# reliable set that really does mean stop, and let everything else wait.
+_STOP_REQUEST = re.compile(
+    r"^\s*(?:/stop|stop|cancel|abort|wait|hold on|hang on|no wait|"
+    r"scrap that|forget it|never mind|nevermind|belay that)\b",
+    re.IGNORECASE,
+)
+
+# A follow-up waits this long for the running turn before giving up and
+# interrupting it after all, so a genuinely wedged turn cannot strand the
+# chat for good.
+FOLLOWUP_WAIT_SECONDS = int(os.environ.get("FOLLOWUP_WAIT_SECONDS", "900"))
+
+
+def _is_stop_request(text: str) -> bool:
+    """True when the message means 'drop what you are doing'."""
+    return bool(_STOP_REQUEST.match(text or ""))
+
+
 def _user_error_message(exc: Exception, current_model: str | None = None) -> str:
     """Never leak low-level provider/HTTP parser errors into Telegram."""
     detail = str(exc).lower()
@@ -1062,6 +1085,44 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # sessions (other topics / the DM) are unaffected and run in parallel.
         running: dict = bot_data["running_turns"]
         swap_lock = _session_lock(bot_data, chat.id, thread_id)
+
+        # Wait for a running turn rather than killing it, unless this message
+        # actually says to stop. Long work (triage, a Beeper sweep) runs as a
+        # turn, so cancelling on every message means any passing remark
+        # destroys an hour of it. Waiting is bounded, so a wedged turn still
+        # yields the chat back.
+        prev = running.get(key)
+        if prev is not None and not prev.done() and not _is_stop_request(text):
+            started = bot_data.get("turn_started", {}).get(key)
+            if started is not None:
+                seconds = int(asyncio.get_running_loop().time() - started)
+                elapsed = f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
+            else:
+                elapsed = "a while"
+            log.info(
+                "holding follow-up while a turn runs chat=%s thread=%s",
+                chat.id,
+                thread_id,
+            )
+            try:
+                await message.reply_text(
+                    f"Still on the previous job ({elapsed}) — I'll answer this "
+                    f"straight after. Say \u201cstop\u201d if you'd rather I drop it."
+                )
+            except Exception:
+                log.exception("failed to acknowledge a held follow-up")
+            # Waiting on the task does not cancel it, and a timeout here leaves
+            # it running: the interrupt below is then the deliberate fallback.
+            await asyncio.wait({prev}, timeout=FOLLOWUP_WAIT_SECONDS)
+            if not prev.done():
+                log.info(
+                    "follow-up waited %ss; interrupting the turn after all "
+                    "chat=%s thread=%s",
+                    FOLLOWUP_WAIT_SECONDS,
+                    chat.id,
+                    thread_id,
+                )
+
         async with swap_lock:
             prev = running.get(key)
             if prev is not None and not prev.done():
