@@ -226,7 +226,20 @@ def _format_macro_prompt(report: str) -> str:
 
 
 async def _send_daily_macro_prompt(telegram_bot, history) -> None:
-    """Run the durable pre-fill and post it directly to the Macros topic."""
+    """Run the durable pre-fill and post it directly to the Macros topic.
+
+    At most once per local day: a stamp file next to the script records the
+    last day sent, so a restart, or moving MACRO_PROMPT_HOUR later on a day it
+    already fired, can't post a second check-in."""
+    from datetime import datetime
+
+    today = datetime.now(ZoneInfo(os.environ.get("TIMEZONE", "UTC"))).date().isoformat()
+    stamp = Path(MACRO_PROMPT_SCRIPT).with_name("last_prompt_date.txt")
+    try:
+        if stamp.read_text().strip() == today:
+            return
+    except OSError:
+        pass
     proc = await asyncio.create_subprocess_exec(
         "/app/.venv/bin/python3",
         MACRO_PROMPT_SCRIPT,
@@ -252,6 +265,10 @@ async def _send_daily_macro_prompt(telegram_bot, history) -> None:
         ),
         message,
     )
+    try:
+        stamp.write_text(today)
+    except OSError:
+        log.exception("could not write macro prompt stamp")
 
 
 def _digest_header(report_date: str, *, so_far: bool = False) -> str:
