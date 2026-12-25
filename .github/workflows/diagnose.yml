@@ -26,6 +26,10 @@ on:
         description: "Grow the data volume to this many GB (blank = leave alone)"
         required: false
         default: ""
+      probe_codex:
+        description: "Run codex once and report only its exit code: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -172,3 +176,35 @@ jobs:
           flyctl machine restart 86763ebe096068 -a iris-familiar
           sleep 20
           flyctl status -a iris-familiar
+
+      # Does Codex itself still work? Runs one trivial turn in a scratch dir
+      # and reports ONLY the exit code and whether any bytes were produced.
+      # No stdout, no stderr, no prompt and no reply are printed, so nothing
+      # from her account or her chats can reach this log. Also lists env var
+      # NAMES (never values) to show which provider credentials exist.
+      - name: Probe codex and list credential names
+        if: ${{ inputs.probe_codex == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          probe='
+          echo "--- credential env var names present (names only) ---";
+          printenv | cut -d= -f1 | grep -iE "key|token|auth|backend|model" | sort;
+          echo "--- codex with her sign-in: exit code only ---";
+          work=$(mktemp -d);
+          CODEX_HOME=/data/iris-codex-login timeout 60 codex exec -m gpt-6.2-sol \
+            --cd "$work" "reply with the single word ok" >"$work/out" 2>"$work/err";
+          echo "exit=$?";
+          echo "stdout_bytes=$(wc -c <"$work/out") stderr_bytes=$(wc -c <"$work/err")";
+          echo "--- codex with api key instead: exit code only ---";
+          if [ -n "$OPENAI_API_KEY" ]; then
+            work2=$(mktemp -d);
+            CODEX_HOME=$(mktemp -d) CODEX_API_KEY="$OPENAI_API_KEY" timeout 60 codex exec \
+              -m gpt-6.2-sol --cd "$work2" "reply with the single word ok" >/dev/null 2>&1;
+            echo "exit=$?";
+          else
+            echo "OPENAI_API_KEY not set";
+          fi;
+          rm -rf "$work" "$work2" 2>/dev/null;
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
