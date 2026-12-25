@@ -34,6 +34,10 @@ on:
         description: "Try each known model, report exit codes only: true/false"
         required: false
         default: "false"
+      probe_api:
+        description: "Report HTTP status codes from the providers: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -236,5 +240,30 @@ jobs:
             >/dev/null 2>&1 </dev/null;
           echo "claude exit=$?";
           rm -rf "$w";
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
+
+      # HTTP status codes only. 401 means the key is rejected, 429 a quota or
+      # rate limit, 200 that the account is fine and the fault is hers. No
+      # response body, header or key is printed -- curl writes only the status
+      # number, and the key is passed from the environment, never echoed.
+      - name: Provider HTTP status
+        if: ${{ inputs.probe_api == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          probe='
+          echo "--- openai /v1/models with her api key (status only) ---";
+          curl -s -o /dev/null -w "status=%{http_code}\n" --max-time 25 \
+            -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models;
+          echo "--- openai reachable at all (no auth, status only) ---";
+          curl -s -o /dev/null -w "status=%{http_code}\n" --max-time 25 https://api.openai.com/v1/models;
+          echo "--- anthropic reachable (no auth, status only) ---";
+          curl -s -o /dev/null -w "status=%{http_code}\n" --max-time 25 https://api.anthropic.com/v1/messages;
+          echo "--- telegram reachable (status only, no token) ---";
+          curl -s -o /dev/null -w "status=%{http_code}\n" --max-time 25 https://api.telegram.org;
+          echo "--- is the sdk bundled claude cli present? ---";
+          find / -name "cli.js" -path "*claude*" -not -path "*/proc/*" 2>/dev/null | head -3;
+          python -c "import claude_agent_sdk, sys; print(\"sdk import ok\")" 2>&1 | tail -1;
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
