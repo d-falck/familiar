@@ -81,6 +81,18 @@ class PrivateServer(HTTPServer):
 
 if __name__ == "__main__":
     config = Path("/root/.beeper")
+    import shutil
+    durable = Path("/root/.config/iris-cli")
+    if not config.is_symlink():
+        if not durable.exists():
+            durable.mkdir(mode=0o700)
+            shutil.copy2(config / "config.json", durable)
+            shutil.copytree(config / "targets", durable / "targets")
+        config.rename("/root/.beeper-image")
+        for name in ("apps", "bin", "installations.json"):
+            if not (durable / name).is_symlink():
+                (durable / name).symlink_to(Path("/root/.beeper-image") / name)
+        config.symlink_to(durable)
     profile = Path("/root/.config/iris-beeper")
     profile.mkdir(mode=0o700, exist_ok=True)
     (config / "profiles").mkdir(exist_ok=True)
