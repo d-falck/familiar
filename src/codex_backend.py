@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -35,6 +36,58 @@ log = logging.getLogger(__name__)
 # See claude_backend for rationale: must clear the longest legitimate silent
 # gap (a single multi-minute tool call), not just normal token latency.
 IDLE_TIMEOUT_SECONDS = int(os.environ.get("AGENT_IDLE_TIMEOUT_SECONDS", "300"))
+
+# Writing the prompt to the child's stdin is not covered by IDLE_TIMEOUT,
+# which only wraps readline. The prompt carries the whole system prompt and
+# memory (168KB in prod), far past the 64KB pipe buffer, so if the CLI never
+# drains stdin the write blocks for good and the chat goes silent with no
+# error. Bound it: a wedged handoff must fail loudly instead.
+STARTUP_TIMEOUT_SECONDS = int(os.environ.get("AGENT_STARTUP_TIMEOUT_SECONDS", "120"))
+
+# Each run unpacks Codex's helper binaries into its own CODEX_HOME, ~110MB,
+# on the data volume (Codex will not create them under /tmp). The directory
+# is removed when the run unwinds, so every hung or killed turn leaves one
+# behind. Thirty of them filled the volume in production, which silenced her
+# for three days: a full volume stops the history write that marks an update
+# handled, so turns neither complete nor fail.
+STALE_HOME_AGE_SECONDS = int(os.environ.get("CODEX_HOME_MAX_AGE_SECONDS", "21600"))
+
+# A turn needs room for a fresh CODEX_HOME plus history and attachment
+# writes. Below this, say so rather than wedge.
+MIN_FREE_MB = int(os.environ.get("AGENT_MIN_FREE_MB", "250"))
+
+
+def _home_base() -> str:
+    return os.environ.get("CODEX_HOME_BASE") or tempfile.gettempdir()
+
+
+def sweep_stale_homes(max_age_seconds: int = STALE_HOME_AGE_SECONDS) -> int:
+    """Delete CODEX_HOME dirs left behind by turns that never unwound.
+
+    Only directories older than max_age_seconds go, so a live turn's own
+    home is never taken out from under it. Returns how many were removed.
+    """
+    base = Path(_home_base())
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for home in base.glob("codex-home-*"):
+        if not home.is_dir():
+            continue
+        try:
+            if home.stat().st_mtime >= cutoff:
+                continue
+            shutil.rmtree(home, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        log.info("swept %d stale codex home(s)", removed)
+    return removed
+
+
+def free_mb(path: str | None = None) -> int:
+    usage = shutil.disk_usage(path or _home_base())
+    return usage.free // (1024 * 1024)
 
 
 _IMAGE_MARKER_RE = re.compile(r"\[attached image: ([^\]\n]+)\]")
@@ -131,6 +184,14 @@ async def run(
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> str:
+    sweep_stale_homes()
+    available = free_mb()
+    if available < MIN_FREE_MB:
+        raise RuntimeError(
+            f"only {available}MB free on {_home_base()} — not enough to run a "
+            f"turn (needs {MIN_FREE_MB}MB). Free space on the volume or grow "
+            f"it with `flyctl volumes extend`."
+        )
     login_home = Path(os.environ.get("CODEX_CHATGPT_HOME", "/data/iris-codex-login"))
     subscription = (login_home / "auth.json").is_file()
     if not subscription and not os.environ.get("OPENAI_API_KEY"):
@@ -152,12 +213,43 @@ async def run(
     else:
         env["CODEX_API_KEY"] = os.environ["OPENAI_API_KEY"]
 
+    images = _recent_image_paths(messages)
     try:
-        return await _run_proc(
-            full_prompt, model, final_file, workdir, env,
-            images=_recent_image_paths(messages),
-            on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
-        )
+        try:
+            return await _run_proc(
+                full_prompt, model, final_file, workdir, env,
+                images=images,
+                on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
+            )
+        except RuntimeError:
+            # A ChatGPT sign-in can stop working while its auth.json sits there
+            # looking fine — that is what happened on 20 December, and because
+            # the subscription branch pops the API key there was nothing behind
+            # it: every turn failed for five days. Treat the sign-in as a
+            # preference, not a commitment. Only a RuntimeError retries;
+            # CancelledError is interrupt-on-send and must stay cancelled.
+            if not (subscription and os.environ.get("OPENAI_API_KEY")):
+                raise
+            log.exception("codex failed on the chatgpt sign-in; retrying on the api key")
+            # The subscription run put config.toml in the login home, so the
+            # throwaway home has none: reuse it as-is and she would lose every
+            # MCP tool on the fallback. Write a configured home instead.
+            key_home = _write_codex_home(mcp_servers)
+            key_env = {
+                **os.environ,
+                "CODEX_HOME": key_home,
+                "CODEX_API_KEY": os.environ["OPENAI_API_KEY"],
+            }
+            try:
+                return await _run_proc(
+                    full_prompt, model, Path(key_home, "final.txt"), workdir,
+                    key_env,
+                    images=images,
+                    on_tool_use=on_tool_use, on_text=on_text,
+                    on_thinking=on_thinking,
+                )
+            finally:
+                shutil.rmtree(key_home, ignore_errors=True)
     finally:
         shutil.rmtree(codex_home, ignore_errors=True)
 
@@ -198,9 +290,35 @@ async def _drive_proc(
     proc, full_prompt, final_file,
     *, on_tool_use, on_text, on_thinking,
 ) -> str:
-    proc.stdin.write(full_prompt.encode())
-    await proc.stdin.drain()
-    proc.stdin.close()
+    # stderr is a pipe nobody read until the process exited. Codex can emit
+    # more than the 64KB pipe buffer holds (MCP connection noise, warnings),
+    # and once it fills, Codex blocks writing to it, stops producing stdout,
+    # and only the idle timeout ends the turn five minutes later with a
+    # misleading "no output" error. Drain it alongside stdout, keeping the
+    # tail for the exit-code diagnosis below.
+    stderr_chunks: list[bytes] = []
+
+    async def _drain_stderr() -> None:
+        while True:
+            chunk = await proc.stderr.read(8192)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+            del stderr_chunks[:-64]
+
+    stderr_task = asyncio.create_task(_drain_stderr())
+
+    try:
+        async with asyncio.timeout(STARTUP_TIMEOUT_SECONDS):
+            proc.stdin.write(full_prompt.encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
+    except (TimeoutError, asyncio.TimeoutError):
+        stderr_task.cancel()
+        raise RuntimeError(
+            f"codex did not accept the {len(full_prompt)}-char prompt within "
+            f"{STARTUP_TIMEOUT_SECONDS}s — the CLI is not draining stdin"
+        )
 
     last_text = ""
 
@@ -236,6 +354,7 @@ async def _drive_proc(
         )
 
     await proc.wait()
+    stderr_task.cancel()
 
     final = ""
     if final_file.exists():
@@ -243,7 +362,7 @@ async def _drive_proc(
     reply = final or last_text
 
     if proc.returncode != 0:
-        stderr = (await proc.stderr.read()).decode(errors="replace").strip()
+        stderr = b"".join(stderr_chunks).decode(errors="replace").strip()
         log.error("codex exited %s: %s", proc.returncode, stderr[:2000])
         # A hard exit with nothing produced is almost always auth or billing
         # (this is how the last Codex attempt died: the account had no model
