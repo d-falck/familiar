@@ -54,6 +54,10 @@ on:
         description: "Check the Claude backend escape hatch works: true/false"
         required: false
         default: "false"
+      probe_checkout:
+        description: "Read her working checkout state (read-only): true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -381,3 +385,14 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /app 2>/dev/null; pwd; ls -d .venv 2>/dev/null; uv run python -c \"import claude_agent_sdk; print(1)\" 2>&1 | tail -2; find / -name cli.js -path \"*claude*\" -not -path \"/proc/*\" 2>/dev/null | head -2; printenv | cut -d= -f1 | grep -iE \"anthropic|claude\" | sort'" || true
+
+      # Her own fixes live in /data/familiar until she pushes, and her deploy
+      # is queued behind long jobs that the next message cancels, so work can
+      # sit here indefinitely. Read-only: branch, commits ahead of origin and
+      # changed file names. No file contents and no diffs are printed.
+      - name: Her working checkout
+        if: ${{ inputs.probe_checkout == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 0; echo BRANCH; git rev-parse --abbrev-ref HEAD; echo LOCAL_COMMITS; git log --oneline -5; echo AHEAD_OF_ORIGIN; git log --oneline origin/main..HEAD 2>/dev/null | head -10; echo CHANGED_FILES; git status --porcelain | head -30; echo TEST_STATE; ls -la .git/MERGE_HEAD .git/rebase-merge 2>/dev/null || echo clean'" || true
