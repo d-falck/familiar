@@ -7,12 +7,13 @@ markdown consistently and never silently drop a message.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
 import telegramify_markdown
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 
 log = logging.getLogger("telegram_md")
 
@@ -30,7 +31,16 @@ async def send_markdown(send: Send, text: str) -> object | None:
             end = text.rfind("\n", 0, end) + 1 or end
         raw, text = text[:end], text[end:]
         if raw.strip():
-            last = await _send_part(send, raw)
+            try:
+                last = await _send_part(send, raw)
+            except RetryAfter as exc:
+                # Telegram explicitly rejected this part. Retry only this part.
+                await asyncio.sleep(exc.retry_after)
+                try:
+                    last = await _send_part(send, raw)
+                except RetryAfter:
+                    log.warning("Telegram still throttling reply after retry")
+                    return None
             if last is None:
                 break
     return last
@@ -47,6 +57,8 @@ async def _send_part(send: Send, raw: str) -> object | None:
     if md:
         try:
             return await send(md, ParseMode.MARKDOWN_V2)
+        except RetryAfter:
+            raise
         except BadRequest as exc:
             log.warning("MarkdownV2 rejected (%s); retrying as plain text", exc)
         except Exception:
@@ -57,6 +69,8 @@ async def _send_part(send: Send, raw: str) -> object | None:
             return None
     try:
         return await send(raw, None)
+    except RetryAfter:
+        raise
     except Exception:
         log.exception("plain-text send failed")
         return None

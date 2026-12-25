@@ -17,6 +17,7 @@ from aiohttp import web
 from composio import Composio
 from dotenv import load_dotenv
 from telegram import MessageEntity, ReactionTypeEmoji, Update
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -819,6 +820,22 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not text:
         return
 
+    bot_data = context.application.bot_data
+    key = (chat.id, thread_id)
+    active = bot_data.get("running_turns", {}).get(key)
+    if (chat.type == "private" or chat.id in workspace_chat_ids) and active and not active.done():
+        if re.fullmatch(
+            r"(?:sup|hello|hi|status|update|(?:are )?you there|any updates?|"
+            r"how['’]s it going|what['’]s up|(?:are you )?still working)[?!. ]*",
+            text.strip(), re.I,
+        ):
+            started = bot_data["turn_started"][key]
+            seconds = int(asyncio.get_running_loop().time() - started)
+            elapsed = f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
+            await message.reply_text(f"I’m still working on your request ({elapsed} so far).")
+            _mark_handled(bot_data, update.update_id)
+            return
+
     author = user.username or user.full_name
     history.add_user(chat.id, author, text, thread_id=thread_id)
 
@@ -863,6 +880,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async def send_debug(text: str) -> None:
         if not debug_chat_id or not text:
             return
+        now = asyncio.get_running_loop().time()
+        if now < bot_data.get("debug_after", 0):
+            return
+        bot_data["debug_after"] = now + 4
         chunk_size = 4000
         for i in range(0, len(text), chunk_size):
             try:
@@ -871,6 +892,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     text=text[i : i + chunk_size],
                     disable_notification=True,
                 )
+            except RetryAfter as exc:
+                bot_data["debug_after"] = now + exc.retry_after
+                return
             except Exception:
                 log.exception("failed to send debug message")
                 return
@@ -917,8 +941,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 chat_id=chat.id, message_thread_id=thread_id or None, action="typing"
             )
             await asyncio.sleep(4)
-
-    bot_data = context.application.bot_data
 
     async def run_turn() -> None:
         typing = asyncio.create_task(keep_typing())
@@ -1011,23 +1033,25 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # user still gets told (they're waiting on us), but storing the raw
         # string costs context forever and re-feeds it to the classifier on
         # every later turn. A 24%-of-the-DB pile of these built up before this.
-        if not refused and not limited and not is_backend_error(reply):
-            history.add_assistant(chat.id, reply, thread_id=thread_id)
         await set_reaction(REACTION_ERROR if error or refused else None)
         await send_debug(f"⚠️ {error}" if error else f"{'⚠️' if refused else '✅'} {reply}")
         # If the final reply is identical to the last text block we already
         # streamed, skip it — no point duplicating the message.
         if error or sent_reply != last_streamed_text["value"]:
-            await send_markdown(
+            delivered = await send_markdown(
                 lambda body, pm: message.reply_text(body, parse_mode=pm),
                 sent_reply,
             )
+            if delivered is None:
+                log.error("reply delivery incomplete chat=%s thread=%s", chat.id, thread_id)
+                return
+        if not refused and not limited and not is_backend_error(reply):
+            history.add_assistant(chat.id, reply, thread_id=thread_id)
         # Mark fully handled only now (turn done + reply sent) so a redelivery
         # after a restart can't fire a duplicate, while an interrupted turn
         # (which never reaches here) still re-runs and isn't lost.
         _mark_handled(bot_data, update.update_id)
 
-    key = (chat.id, thread_id)
     if bot_data.get("interrupt_on_send", True):
         # Interrupt-on-send: a new message in this session cancels the in-flight
         # turn and starts a fresh one, which reloads the transcript (now holding
@@ -1046,6 +1070,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 bot_data.setdefault("interrupted_keys", set()).add(key)
             task = asyncio.create_task(run_turn())
             running[key] = task
+            bot_data.setdefault("turn_started", {})[key] = asyncio.get_running_loop().time()
         try:
             await task
         except asyncio.CancelledError:
@@ -1054,6 +1079,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         finally:
             if running.get(key) is task:
                 running.pop(key, None)
+                bot_data["turn_started"].pop(key, None)
     else:
         # Legacy: serialize turns within a session — a follow-up waits for the
         # prior turn rather than interrupting it.
