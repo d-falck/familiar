@@ -46,6 +46,10 @@ on:
         description: "Compare sign-in vs api-key with her exact flags: true/false"
         required: false
         default: "false"
+      fix_auth:
+        description: "Move the dead ChatGPT sign-in aside so the API key is used: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -330,3 +334,34 @@ jobs:
           echo "--- auth.json age ---"; stat -c "%y" /data/iris-codex-login/auth.json;
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
+
+      # The ChatGPT sign-in is dead but her code prefers it whenever the file
+      # exists, popping OPENAI_API_KEY so nothing is left to fall back to.
+      # Renaming auth.json makes that check false, so the next turn uses the
+      # API key, which answers fine. She re-reads the file every turn, so no
+      # restart is needed. This renames, never deletes, so it is reversible.
+      - name: Move the dead sign-in aside
+        if: ${{ inputs.fix_auth == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          fix='
+          cd /data/iris-codex-login || exit 1;
+          if [ -f auth.json ]; then
+            mv auth.json "auth.json.stale-$(date +%Y%m%d-%H%M%S)";
+            echo "renamed auth.json (kept, not deleted)";
+          else
+            echo "no auth.json present — nothing to do";
+          fi;
+          echo "--- sign-in files now ---"; ls -la auth.json* 2>&1;
+          echo "--- her code will now see subscription=false, api key path ---";
+          echo "--- verifying a turn with her exact invocation ---";
+          w=$(mktemp -d); cd "$w";
+          printf "reply with the single word ok" | \
+            CODEX_HOME=$(mktemp -d) CODEX_API_KEY="$OPENAI_API_KEY" timeout 90 \
+            codex exec --json --yolo -m gpt-6.2-sol --output-last-message "$w/final.txt" - \
+            >/dev/null 2>&1;
+          echo "exit=$? final_bytes=$(wc -c <"$w/final.txt" 2>/dev/null || echo 0)";
+          cd /; rm -rf "$w";
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$fix'"
