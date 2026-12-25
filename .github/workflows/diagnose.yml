@@ -58,6 +58,10 @@ on:
         description: "Read her working checkout state (read-only): true/false"
         required: false
         default: "false"
+      verify_her_commit:
+        description: "Run her test suite in her checkout: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -396,3 +400,12 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 0; echo BRANCH; git rev-parse --abbrev-ref HEAD; echo LOCAL_COMMITS; git log --oneline -5; echo AHEAD_OF_ORIGIN; git log --oneline origin/main..HEAD 2>/dev/null | head -10; echo CHANGED_FILES; git status --porcelain | head -30; echo TEST_STATE; ls -la .git/MERGE_HEAD .git/rebase-merge 2>/dev/null || echo clean'" || true
+
+      # Before anyone ships her unpushed commit, confirm its tests pass in her
+      # own checkout. Prints only the unittest summary lines.
+      - name: Verify her unpushed commit
+        if: ${{ inputs.verify_her_commit == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 0; git log --oneline -1; uv run python -m unittest discover -s src -p \"test_*.py\" 2>&1 | tail -4'" || true
