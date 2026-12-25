@@ -15,6 +15,7 @@ TIMEZONE = os.environ.get("TIMEZONE", "UTC")
 SCHEDULE_INTERVAL_SECONDS = os.environ.get("SCHEDULE_INTERVAL_SECONDS")
 
 TRIAGE_HOUR = int(os.environ.get("TRIAGE_HOUR", "8"))
+PLAN_INTERVAL = 300
 
 MACRO_PROMPT_HOUR = int(os.environ.get("MACRO_PROMPT_HOUR", "23"))
 MACRO_PROMPT_CHAT_ID = int(os.environ.get("MACRO_PROMPT_CHAT_ID", "-1003945099460"))
@@ -66,6 +67,13 @@ def describe() -> list[dict]:
     every = int(SCHEDULE_INTERVAL_SECONDS)
     cadence = "Every hour" if every == 3600 else f"Every {every // 60} min"
     rows = [
+        {
+            "hour": -1,
+            "when": f"Every {PLAN_INTERVAL // 60} min",
+            "name": "Calendar plans",
+            "where": "DM after a calendar change",
+            "what": "Check recent Beeper chats and Gmail for agreed plans.",
+        },
         {
             "hour": -1,
             "when": f"{cadence}, on the boundary",

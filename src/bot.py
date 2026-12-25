@@ -1473,6 +1473,8 @@ async def _run() -> None:
     # the default; the agent should return nothing for uneventful ticks.
     schedule_interval_raw = os.environ.get("SCHEDULE_INTERVAL_SECONDS")
     if schedule_interval_raw and trigger_chat_raw:
+        from chat_plans import monitor
+        asyncio.create_task(monitor(app.bot, history, int(trigger_chat_raw)))
         tz = ZoneInfo(os.environ.get("TIMEZONE", "UTC"))
         asyncio.create_task(
             _run_scheduler(
