@@ -88,7 +88,7 @@ if __name__ == "__main__":
             durable.mkdir(mode=0o700)
             shutil.copy2(config / "config.json", durable)
             shutil.copytree(config / "targets", durable / "targets")
-        config.rename("/root/.beeper-image")
+        shutil.move(str(config), "/root/.beeper-image")
         for name in ("apps", "bin", "installations.json"):
             if not (durable / name).is_symlink():
                 (durable / name).symlink_to(Path("/root/.beeper-image") / name)
