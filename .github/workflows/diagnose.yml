@@ -38,6 +38,10 @@ on:
         description: "Report HTTP status codes from the providers: true/false"
         required: false
         default: "false"
+      probe_real:
+        description: "Run codex exactly as her code does, exit codes only: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -265,5 +269,32 @@ jobs:
           echo "--- is the sdk bundled claude cli present? ---";
           find / -name "cli.js" -path "*claude*" -not -path "*/proc/*" 2>/dev/null | head -3;
           python -c "import claude_agent_sdk, sys; print(\"sdk import ok\")" 2>&1 | tail -1;
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
+
+      # The earlier probe passed --cd, which her code does not, and a bad flag
+      # would fail every model and both auth paths identically before auth is
+      # even attempted. This mirrors her invocation exactly: --json --yolo,
+      # --output-last-message, prompt on stdin, cwd set by cd. Exit codes and
+      # byte counts only; no output is printed.
+      - name: Run codex as her code does
+        if: ${{ inputs.probe_real == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          probe='
+          echo "--- does codex accept --cd at all? (was my probe wrong) ---";
+          codex exec --help 2>&1 | grep -c -- "--cd";
+          echo "--- her exact invocation, per model (exit code only) ---";
+          for m in gpt-6.2-sol gpt-6.3-astra gpt-5.6-sol; do
+            w=$(mktemp -d);
+            cd "$w";
+            printf "reply with the single word ok" | \
+              CODEX_HOME=/data/iris-codex-login timeout 90 codex exec --json --yolo \
+              -m "$m" --output-last-message "$w/final.txt" - >"$w/out" 2>"$w/err";
+            code=$?;
+            echo "$m exit=$code stdout_bytes=$(wc -c <"$w/out") stderr_bytes=$(wc -c <"$w/err") final_bytes=$(wc -c <"$w/final.txt" 2>/dev/null || echo 0)";
+            cd /; rm -rf "$w";
+          done;
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
