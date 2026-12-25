@@ -254,7 +254,7 @@ class SignInFallbackTests(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         login = Path(self.dir.name, "login")
         login.mkdir()
-        (login / "auth.json").write_text("{}")
+        (login / "auth.json").write_text('{"auth_mode":"chatgpt"}')
         self._saved = {
             k: os.environ.get(k)
             for k in ("CODEX_CHATGPT_HOME", "CODEX_HOME_BASE", "OPENAI_API_KEY")
@@ -287,35 +287,22 @@ class SignInFallbackTests(unittest.TestCase):
             )
         )
 
-    def test_a_dead_sign_in_falls_back_to_the_api_key(self):
-        calls = []
+    def test_missing_login_blocks_paid_api(self):
+        (Path(os.environ["CODEX_CHATGPT_HOME"]) / "auth.json").unlink()
+        with self.assertRaisesRegex(RuntimeError, "ChatGPT login required"):
+            self._go()
 
+    def test_no_paid_retry(self):
+        calls = []
         async def behaviour(prompt, model, final_file, workdir, env, **kw):
             calls.append(env)
-            if len(calls) == 1:
-                raise RuntimeError("codex exited 1: no stderr")
-            return "ok"
-
+            raise RuntimeError("failed")
         self._patch_run_proc(behaviour)
-        self.assertEqual(self._go(), "ok")
-        self.assertEqual(len(calls), 2)
-        # First attempt uses the sign-in with no key; the retry uses the key.
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            self._go()
+        self.assertEqual(len(calls), 1)
         self.assertNotIn("CODEX_API_KEY", calls[0])
-        self.assertEqual(calls[1]["CODEX_API_KEY"], "sk-test")
-
-    def test_the_fallback_still_has_her_mcp_tools_configured(self):
-        homes = []
-
-        async def behaviour(prompt, model, final_file, workdir, env, **kw):
-            homes.append(env["CODEX_HOME"])
-            if len(homes) == 1:
-                raise RuntimeError("codex exited 1: no stderr")
-            config = Path(env["CODEX_HOME"], "config.toml").read_text()
-            self.assertIn("mcp_servers.notion", config)
-            return "ok"
-
-        self._patch_run_proc(behaviour)
-        self.assertEqual(self._go(), "ok")
+        self.assertNotIn("OPENAI_API_KEY", calls[0])
 
     def test_an_interrupted_turn_is_not_retried(self):
         calls = []

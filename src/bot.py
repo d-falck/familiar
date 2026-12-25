@@ -102,6 +102,8 @@ _is_limit_message = is_limit_message
 def _user_error_message(exc: Exception, current_model: str | None = None) -> str:
     """Never leak low-level provider/HTTP parser errors into Telegram."""
     detail = str(exc).lower()
+    if "chatgpt login required" in detail:
+        return "ChatGPT sign-in is missing. Paid fallback is off. Use /model opus to restore chat while we reconnect."
     if _contains_transient_stream_error(exc):
         return (
             "That turn hit a temporary connection error. Please send it again; "
