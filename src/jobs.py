@@ -16,7 +16,7 @@ SCHEDULE_INTERVAL_SECONDS = os.environ.get("SCHEDULE_INTERVAL_SECONDS")
 
 TRIAGE_HOUR = int(os.environ.get("TRIAGE_HOUR", "8"))
 
-MACRO_PROMPT_HOUR = int(os.environ.get("MACRO_PROMPT_HOUR", "20"))
+MACRO_PROMPT_HOUR = int(os.environ.get("MACRO_PROMPT_HOUR", "23"))
 MACRO_PROMPT_CHAT_ID = int(os.environ.get("MACRO_PROMPT_CHAT_ID", "-1003945099460"))
 MACRO_PROMPT_THREAD_ID = int(os.environ.get("MACRO_PROMPT_THREAD_ID", "169"))
 MACRO_PROMPT_SCRIPT = os.environ.get(
