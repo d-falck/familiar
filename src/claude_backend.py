@@ -39,6 +39,22 @@ log = logging.getLogger(__name__)
 # still reaping a genuinely stuck subprocess. Override via env if needed.
 IDLE_TIMEOUT_SECONDS = int(os.environ.get("AGENT_IDLE_TIMEOUT_SECONDS", "300"))
 
+# While a tool call is in flight the model is legitimately silent until the
+# tool returns, so the idle window stretches to cover the tool's own limit
+# (Bash caps at 600s). 2026-12-25: a turn fixed the ChatGPT sign-in, then ran
+# a ~6-min Beeper fetch with a 600s Bash timeout; the 300s watchdog killed the
+# turn mid-tool and Damon got "internal error" instead of the finished reply.
+TOOL_IDLE_TIMEOUT_SECONDS = int(
+    os.environ.get("AGENT_TOOL_IDLE_TIMEOUT_SECONDS", "660")
+)
+
+
+def idle_timeout(tools_in_flight: int) -> int:
+    """Seconds to wait for the next stream message."""
+    if tools_in_flight > 0:
+        return max(IDLE_TIMEOUT_SECONDS, TOOL_IDLE_TIMEOUT_SECONDS)
+    return IDLE_TIMEOUT_SECONDS
+
 # Starting the CLI and handing it the prompt must also be bounded, not just
 # reading the response. IDLE_TIMEOUT_SECONDS only wraps `stream.__anext__()`,
 # so every await before the first stream event used to be unbounded — and the
@@ -132,16 +148,17 @@ async def run(
                 f"{STARTUP_TIMEOUT_SECONDS}s — the CLI is not draining stdin"
             )
         stream = client.receive_response().__aiter__()
+        in_flight: set[str] = set()
         while True:
+            window = idle_timeout(len(in_flight))
             try:
-                msg = await asyncio.wait_for(
-                    stream.__anext__(), timeout=IDLE_TIMEOUT_SECONDS
-                )
+                msg = await asyncio.wait_for(stream.__anext__(), timeout=window)
             except StopAsyncIteration:
                 break
             except asyncio.TimeoutError:
                 raise RuntimeError(
-                    f"claude produced no output for {IDLE_TIMEOUT_SECONDS}s — aborting"
+                    f"claude produced no output for {window}s — aborting"
+                    + (f" ({len(in_flight)} tool call(s) still running)" if in_flight else "")
                 )
             if isinstance(msg, AssistantMessage):
                 for block in msg.content:
@@ -155,11 +172,13 @@ async def run(
                             await on_thinking(block.thinking)
                     elif isinstance(block, ToolUseBlock):
                         log.info("[claude tool_use] %s input=%s", block.name, block.input)
+                        in_flight.add(block.id)
                         if on_tool_use:
                             await on_tool_use(block.name, dict(block.input or {}))
             elif isinstance(msg, UserMessage):
                 for block in msg.content if isinstance(msg.content, list) else []:
                     if isinstance(block, ToolResultBlock):
+                        in_flight.discard(block.tool_use_id)
                         content_str = str(block.content)
                         log.info("[claude tool_result] %s: %s", block.tool_use_id, content_str[:500])
                         if on_tool_result:

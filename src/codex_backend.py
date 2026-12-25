@@ -35,6 +35,17 @@ log = logging.getLogger(__name__)
 # See claude_backend for rationale: must clear the longest legitimate silent
 # gap (a single multi-minute tool call), not just normal token latency.
 IDLE_TIMEOUT_SECONDS = int(os.environ.get("AGENT_IDLE_TIMEOUT_SECONDS", "300"))
+# A running tool is legitimately silent until it returns; give it the tool's
+# own limit (shell commands cap around 600s) rather than the bare idle window.
+TOOL_IDLE_TIMEOUT_SECONDS = int(
+    os.environ.get("AGENT_TOOL_IDLE_TIMEOUT_SECONDS", "660")
+)
+
+
+def _idle_timeout(tools_in_flight: int) -> int:
+    if tools_in_flight > 0:
+        return max(IDLE_TIMEOUT_SECONDS, TOOL_IDLE_TIMEOUT_SECONDS)
+    return IDLE_TIMEOUT_SECONDS
 
 # Writing the prompt to the child's stdin is not covered by IDLE_TIMEOUT,
 # which only wraps readline. The prompt carries the whole system prompt and
@@ -141,6 +152,22 @@ def _write_codex_home(mcp_servers: dict, persistent_home: Path | None = None) ->
         config.write("\n".join(lines))
     Path(config.name).replace(config_home / "config.toml")
     return home
+
+
+_TOOL_ITEM_TYPES = {"command_execution", "mcp_tool_call"}
+
+
+def _track_tool(event: dict, in_flight: set) -> None:
+    """Keep the set of running tool items current, so the idle watchdog can
+    give a long command its full time instead of killing the turn mid-tool."""
+    item = event.get("item") or {}
+    if item.get("type") not in _TOOL_ITEM_TYPES:
+        return
+    key = str(item.get("id") or id(item))
+    if event.get("type") == "item.started":
+        in_flight.add(key)
+    elif event.get("type") == "item.completed":
+        in_flight.discard(key)
 
 
 async def _dispatch_event(
@@ -288,15 +315,16 @@ async def _drive_proc(
         if on_text:
             await on_text(text)
 
+    in_flight: set[str] = set()
     while True:
+        window = _idle_timeout(len(in_flight))
         try:
-            raw = await asyncio.wait_for(
-                proc.stdout.readline(), timeout=IDLE_TIMEOUT_SECONDS
-            )
+            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=window)
         except asyncio.TimeoutError:
             proc.kill()
             raise RuntimeError(
-                f"codex produced no output for {IDLE_TIMEOUT_SECONDS}s — aborting"
+                f"codex produced no output for {window}s — aborting"
+                + (f" ({len(in_flight)} tool call(s) still running)" if in_flight else "")
             )
         if not raw:
             break
@@ -309,6 +337,7 @@ async def _drive_proc(
             log.info("[codex non-json] %s", line[:500])
             continue
         log.info("[codex event] %s", line[:500])
+        _track_tool(event, in_flight)
         await _dispatch_event(
             event, on_tool_use=on_tool_use, on_text=_on_text, on_thinking=on_thinking
         )
