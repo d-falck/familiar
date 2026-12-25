@@ -42,6 +42,10 @@ on:
         description: "Run codex exactly as her code does, exit codes only: true/false"
         required: false
         default: "false"
+      probe_auth:
+        description: "Compare sign-in vs api-key with her exact flags: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -296,5 +300,33 @@ jobs:
             echo "$m exit=$code stdout_bytes=$(wc -c <"$w/out") stderr_bytes=$(wc -c <"$w/err") final_bytes=$(wc -c <"$w/final.txt" 2>/dev/null || echo 0)";
             cd /; rm -rf "$w";
           done;
+          '
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
+
+      # Her code uses the ChatGPT sign-in whenever auth.json exists, and pops
+      # OPENAI_API_KEY when it does, so there is no fallback behind it. If the
+      # key path works and the sign-in path does not, the sign-in is stale and
+      # moving auth.json aside restores her. Exit codes and byte counts only.
+      - name: Sign-in versus api key
+        if: ${{ inputs.probe_auth == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          probe='
+          run_one() {
+            w=$(mktemp -d); cd "$w";
+            printf "reply with the single word ok" | timeout 90 codex exec --json --yolo \
+              -m gpt-6.2-sol --output-last-message "$w/final.txt" - >"$w/out" 2>"$w/err";
+            echo "exit=$? stdout_bytes=$(wc -c <"$w/out") stderr_bytes=$(wc -c <"$w/err") final_bytes=$(wc -c <"$w/final.txt" 2>/dev/null || echo 0)";
+            cd /; rm -rf "$w";
+          };
+          echo "--- A: chatgpt sign-in (what she uses now) ---";
+          CODEX_HOME=/data/iris-codex-login run_one;
+          echo "--- B: api key, fresh home (the fallback her code disables) ---";
+          CODEX_HOME=$(mktemp -d) CODEX_API_KEY="$OPENAI_API_KEY" run_one;
+          echo "--- C: api key, fresh home, no mcp servers configured ---";
+          h=$(mktemp -d); printf "web_search = \"live\"\n" > "$h/config.toml";
+          CODEX_HOME="$h" CODEX_API_KEY="$OPENAI_API_KEY" run_one;
+          echo "--- auth.json age ---"; stat -c "%y" /data/iris-codex-login/auth.json;
           '
           flyctl ssh console -a iris-familiar -C "/bin/sh -c '$probe'" || true
