@@ -22,25 +22,29 @@ Send = Callable[[str, object], Awaitable[object]]
 
 
 async def send_markdown(send: Send, text: str) -> object | None:
-    """Deliver ``text`` to Telegram as MarkdownV2, falling back to plain text
-    if the converted markup is rejected. MarkdownV2 is finicky — one stray
-    entity makes Telegram reject the whole message — so a bad conversion must
-    never mean a missing or raw-looking message. The raw text is truncated
-    *before* markdownify so we never slice through an escape and corrupt the
-    markup.
+    last = None
+    while text:
+        end = min(len(text), 3900)
+        while len(text[:end].encode("utf-16-le")) > 7800:
+            end = end * 3 // 4
+        if end < len(text):
+            end = text.rfind("\n", end // 2, end) + 1 or end
+        last = await _part(send, text[:end])
+        if last is None:
+            break
+        text = text[end:]
+    return last
 
-    Returns whatever ``send`` returned (the Telegram ``Message``) so callers
-    can record its id, or None when nothing was delivered.
-    """
-    raw = text[:3900]
+
+async def _part(send: Send, raw: str) -> object | None:
     md = None
     try:
         # telegramify renders unordered lists with a ⦁ (Z-NOTATION SPOT) glyph
         # that looks broken in Telegram; swap it for a clean bullet.
-        md = telegramify_markdown.markdownify(raw).replace("⦁", "•")[:4096]
+        md = telegramify_markdown.markdownify(raw).replace("⦁", "•")
     except Exception:
         log.exception("markdownify failed; sending plain text")
-    if md:
+    if md and len(md.encode("utf-16-le")) <= 8192:
         try:
             return await send(md, ParseMode.MARKDOWN_V2)
         except BadRequest as exc:
