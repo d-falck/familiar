@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from collections import deque
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -112,10 +113,13 @@ _STOP_REQUEST = re.compile(
     re.IGNORECASE,
 )
 
-# A follow-up waits this long for the running turn before giving up and
-# interrupting it after all, so a genuinely wedged turn cannot strand the
-# chat for good.
-FOLLOWUP_WAIT_SECONDS = int(os.environ.get("FOLLOWUP_WAIT_SECONDS", "900"))
+# A follow-up waits this long for the running turn before interrupting it
+# after all. Fifteen minutes was far too long: while an hours-long sweep
+# runs, every message is held for the full wait and the chat is simply dead
+# to him. Two minutes keeps a passing remark from destroying a job while
+# capping how long he can be locked out. There is no good value here — the
+# real fix is for long work not to occupy the reply slot at all.
+FOLLOWUP_WAIT_SECONDS = int(os.environ.get("FOLLOWUP_WAIT_SECONDS", "120"))
 
 
 def _is_stop_request(text: str) -> bool:
@@ -1489,6 +1493,52 @@ async def _run() -> None:
     await app.start()
     await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     log.info("telegram long-polling started")
+
+    # A deploy or crash mid-turn loses the question outright: the user message
+    # is written to history on arrival but the reply only once the turn ends,
+    # and Telegram will not redeliver it because the poll offset has already
+    # moved past it. Nothing else notices, so the chat just goes quiet — which
+    # is exactly what happened at 23:36 on 25 December. On boot, answer any
+    # session whose last word was the user's, within a recent window so an old
+    # conversation is never spontaneously revived.
+    async def _answer_what_the_restart_dropped() -> None:
+        window = int(os.environ.get("RESUME_WINDOW_SECONDS", "1800"))
+        try:
+            stranded = history.unanswered_sessions(time.time() - window)
+        except Exception:
+            log.exception("could not look for unanswered messages")
+            return
+        if not stranded:
+            return
+        log.info("answering %d message(s) dropped by the restart", len(stranded))
+        for chat_id, thread_id, _created in stranded[:5]:
+            try:
+                messages = context_window.trim(
+                    history.load_as_messages(chat_id, thread_id)
+                )
+                if not messages:
+                    continue
+                reply = await respond(messages, **respond_cfg)
+                if undeliverable_reason(reply) or is_silent(reply):
+                    continue
+                history.add_assistant(chat_id, reply, thread_id=thread_id)
+                await send_markdown(
+                    lambda body, pm, _c=chat_id, _t=thread_id: telegram_bot.send_message(
+                        chat_id=_c,
+                        message_thread_id=_t or None,
+                        text=body,
+                        parse_mode=pm,
+                    ),
+                    reply,
+                )
+            except Exception:
+                log.exception(
+                    "failed to answer a dropped message chat=%s thread=%s",
+                    chat_id,
+                    thread_id,
+                )
+
+    asyncio.create_task(_answer_what_the_restart_dropped())
 
     # HTTP server (always running so Fly's http_service has something to
     # route to — even if only /health). The /composio/webhook route is

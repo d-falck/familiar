@@ -68,6 +68,32 @@ class History:
         ).fetchone()
         return row is not None
 
+    def unanswered_sessions(self, since: float) -> list[tuple[int, int, float]]:
+        """Sessions whose newest row is a user message written at/after
+        ``since``, i.e. someone spoke and never got an answer.
+
+        A restart lands here: the message is written to history on arrival but
+        the reply only after the turn completes, so a deploy mid-turn leaves
+        the question stored and unanswered. Telegram will not redeliver it —
+        the poll offset has already moved past it — so nothing else will ever
+        notice. Returns (chat_id, thread_id, created_at), oldest first.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT m.chat_id, m.thread_id, m.role, m.created_at
+            FROM messages m
+            JOIN (
+                SELECT chat_id, thread_id, MAX(id) AS last_id
+                FROM messages GROUP BY chat_id, thread_id
+            ) last
+            ON m.id = last.last_id
+            WHERE m.role = 'user' AND m.created_at >= ?
+            ORDER BY m.created_at
+            """,
+            (since,),
+        ).fetchall()
+        return [(r[0], r[1], r[3]) for r in rows]
+
     def load_as_messages(self, chat_id: int, thread_id: int = 0) -> list[dict]:
         """Return one session as Anthropic-shaped turns, coalescing consecutive user rows."""
         rows = self._conn.execute(
