@@ -62,6 +62,10 @@ on:
         description: "Run her test suite in her checkout: true/false"
         required: false
         default: "false"
+      push_her_commit:
+        description: "Push her finished commit from the machine to main: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -409,3 +413,15 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 0; git log --oneline -1; uv run python -m unittest discover -s src -p \"test_*.py\" 2>&1 | tail -4'" || true
+
+      # Her finished fixes can strand in /data/familiar: the deploy she queues
+      # sits behind a long job, and the next message cancels the turn holding
+      # it. Pushing from the machine ships her own commit. Deploy Iris runs
+      # the tests first and only deploys if they pass, so this cannot ship a
+      # broken commit. Fast-forward only, and only onto main.
+      - name: Push her finished commit
+        if: ${{ inputs.push_her_commit == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 1; git fetch -q origin; echo AHEAD; git log --oneline origin/main..HEAD; echo DIRTY; git status --porcelain | head -5; echo PUSHING; git push origin HEAD:main 2>&1 | tail -5'"
