@@ -66,6 +66,10 @@ on:
         description: "Push her finished commit from the machine to main: true/false"
         required: false
         default: "false"
+      probe_error:
+        description: "Count exception class names in recent logs: true/false"
+        required: false
+        default: "false"
       probe_steering:
         description: "What input channels do the backends support: true/false"
         required: false
@@ -441,4 +445,25 @@ jobs:
         run: |
           echo "::group::does the event stream carry a thread/session id"
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'w=\$(mktemp -d); cd \$w; printf \"say ok\" | CODEX_HOME=/data/iris-codex-login timeout 120 codex exec --json -m gpt-6.2-sol - > \$w/ev 2>/dev/null; echo lines=\$(wc -l < \$w/ev); grep -oE \"\\\"(thread_id|session_id|conversation_id|threadId|sessionId|id)\\\"\" \$w/ev | sort | uniq -c; echo ---TYPES---; grep -oE \"\\\"type\\\": *\\\"[a-z._]+\\\"\" \$w/ev | sort | uniq -c | head -12; cd /; rm -rf \$w'" || true
+          echo "::endgroup::"
+
+      # Which exception is ending her turns. Prints ONLY counts of literal
+      # class names and identifiers named here, never a line of her logs, so
+      # no message body, reply or traceback text can reach CI output.
+      - name: Exception classes in recent logs
+        if: ${{ inputs.probe_error == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl logs --no-tail -a iris-familiar > e.txt 2>&1 || true
+          echo "captured $(wc -l < e.txt) lines"
+          echo "::group::exception classes"
+          grep -oE '\b(TypeError|AttributeError|NameError|UnboundLocalError|KeyError|IndexError|ValueError|RuntimeError|TimeoutError|CancelledError|OSError|JSONDecodeError|ConnectionError|ClientError|BadRequest|Forbidden|RetryAfter|NetworkError|ProcessLookupError|FileNotFoundError|PermissionError)\b' e.txt | sort | uniq -c | sort -rn || true
+          echo "::endgroup::"
+          echo "::group::which of my identifiers appear"
+          grep -oE '\b(on_steerable|steerers|_extract_thread_id|unanswered_sessions|_answer_what_the_restart_dropped|sweep_stale_homes|codex queue|chat_plans|calendar_events|work_connected)\b' e.txt | sort | uniq -c | sort -rn || true
+          echo "::endgroup::"
+          echo "::group::failure sites"
+          grep -coE 'respond failed' e.txt || true
+          grep -oE '(respond failed|scheduled check-in failed|on_steerable callback failed|could not steer|steering the running turn failed|failed to answer a dropped message|could not look for unanswered messages|chat plans failed|plan sweep failed)' e.txt | sort | uniq -c | sort -rn || true
           echo "::endgroup::"
