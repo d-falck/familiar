@@ -18,6 +18,8 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     PermissionResultAllow,
     ResultMessage,
+    StreamEvent,
+    SystemMessage,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -67,6 +69,8 @@ def idle_timeout(tools_in_flight: int) -> int:
 # silence and the backlog only flushes when the process restarts. A bound
 # turns that into an ordinary failed turn, which the caller already reports.
 STARTUP_TIMEOUT_SECONDS = int(os.environ.get("AGENT_STARTUP_TIMEOUT_SECONDS", "120"))
+# After an answer, how long to wait for a turn started by a late message.
+STEER_GRACE_SECONDS = 3
 
 # Largest single NDJSON message the SDK will accept from the CLI. The SDK's
 # default is 1MB, which ONE tool_result can exceed — a Read on a ~700KB JPEG
@@ -150,9 +154,24 @@ async def run(
             )
         # The session is open and has accepted the prompt, so a message that
         # arrives now can be sent straight into it as another user turn —
-        # which is what steering is. Same contract as the Codex backend.
+        # which is what steering is.
+        unsettled = 0  # messages sent since the last result
+        finished = False
+        replies: list[str] = []
+
+        def finish() -> str:
+            # Set before anything can await: from here a new message must be
+            # refused so the caller handles it, not accepted and lost.
+            nonlocal finished
+            finished = True
+            return "\n\n".join(replies) or "(no response)"
+
         if on_steerable is not None:
             async def _send(text: str) -> bool:
+                nonlocal unsettled
+                if finished:
+                    return False
+                unsettled += 1
                 try:
                     await client.query(text)
                 except Exception:
@@ -165,15 +184,38 @@ async def run(
             except Exception:
                 log.exception("on_steerable callback failed")
 
-        stream = client.receive_response().__aiter__()
+        stream = client.receive_messages().__aiter__()
         in_flight: set[str] = set()
+        settling = False
+        upcoming: asyncio.Future | None = None
         while True:
-            window = idle_timeout(len(in_flight))
+            window = STEER_GRACE_SECONDS if settling else idle_timeout(len(in_flight))
+            if upcoming is None:
+                upcoming = asyncio.ensure_future(stream.__anext__())
             try:
-                msg = await asyncio.wait_for(stream.__anext__(), timeout=window)
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError:
+                # Unlike wait_for, a timeout here leaves the read running, so
+                # nothing is dropped if we go round again.
+                await asyncio.wait({upcoming}, timeout=window)
+            except asyncio.CancelledError:
+                upcoming.cancel()
+                raise
+            if upcoming.done():
+                try:
+                    msg = upcoming.result()
+                except StopAsyncIteration:
+                    break
+                upcoming = None
+                if isinstance(msg, (AssistantMessage, StreamEvent)) or (
+                    isinstance(msg, SystemMessage) and msg.subtype == "init"
+                ):
+                    settling = False
+            elif settling and unsettled:
+                unsettled = 0
+                continue
+            else:
+                upcoming.cancel()
+                if settling:
+                    return finish()
                 raise RuntimeError(
                     f"claude produced no output for {window}s — aborting"
                     + (f" ({len(in_flight)} tool call(s) still running)" if in_flight else "")
@@ -215,5 +257,14 @@ async def run(
                     getattr(msg, "is_error", None),
                     (msg.result or "")[:500],
                 )
-                return msg.result or "(no response)"
-    return "(no response)"
+                if msg.result:
+                    replies.append(msg.result)
+                if not unsettled:
+                    return finish()
+                # A message that lands after the last tool call is not folded
+                # into this answer: the CLI starts another turn for it at once.
+                # Returning now would close the session and lose it, so wait
+                # briefly to see whether that turn starts.
+                unsettled = 0
+                settling = True
+        return finish()

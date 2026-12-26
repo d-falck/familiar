@@ -43,6 +43,11 @@ failing silently on the next turn.
 When a turn does die on a usage or quota limit, the reply carries a pointer to
 `/model` naming an alternative — never the model that just ran out.
 
+If Codex is out of quota before a turn has run any tool, that turn is answered
+on Claude (`ANTHROPIC_MODEL`) automatically. This needs `CLAUDE_CODE_OAUTH_TOKEN`
+and is skipped if `ANTHROPIC_API_KEY` is set, so it never moves onto metered
+billing. Every turn tries Codex first, so it returns by itself on reset.
+
 ## Env vars
 
 | Name | Required | Notes |
