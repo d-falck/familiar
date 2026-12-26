@@ -72,7 +72,7 @@ def describe() -> list[dict]:
             "when": f"Every {PLAN_INTERVAL // 60} min",
             "name": "Calendar plans",
             "where": "DM after a calendar change",
-            "what": "Check recent Beeper chats and Gmail for agreed plans.",
+            "what": "Check recent Beeper chats and Gmail for agreed plans and tentative holds.",
         },
         {
             "hour": -1,
