@@ -437,4 +437,8 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
-          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'echo ===SUBCOMMANDS===; codex --help 2>&1 | head -40; echo ===PROTO===; codex proto --help 2>&1 | head -25; echo ===EXEC===; codex exec --help 2>&1 | head -40'" || true
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'echo ===QUEUE===; codex queue --help 2>&1 | head -30; echo ===SESSION_ID_IN_STREAM===; w=$(mktemp -d); cd $w; printf "say ok" | CODEX_HOME=/data/iris-codex-login timeout 90 codex exec --json -m gpt-6.2-sol - 2>/dev/null | head -3 | python3 -c "import sys,json
+for line in sys.stdin:
+    try: e=json.loads(line)
+    except Exception: continue
+    print(e.get(\"type\"), sorted(e.keys()), sorted((e.get(\"item\") or {}).keys())[:6])"; cd /; rm -rf $w'" || true
