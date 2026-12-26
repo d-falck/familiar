@@ -32,6 +32,7 @@ async def respond(
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
     effort: str | None = None,
+    on_session: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     system_prompt = build_system_prompt(
         persona_path=persona_path,
@@ -57,6 +58,8 @@ async def respond(
             mcp_servers=mcp_servers,
             workdir=self_repo_dir,
             max_turns=max_turns,
+            # Only Codex can take a message into a running session today.
+            on_session=on_session,
             **callbacks,
         )
     return await claude_backend.run(

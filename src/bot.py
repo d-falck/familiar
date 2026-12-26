@@ -984,12 +984,19 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if (chat.id, thread_id) in interrupted:
                 interrupted.discard((chat.id, thread_id))
                 messages = messages + [{"role": "user", "content": INTERRUPTION_NOTE}]
+
+            async def on_session(thread_id: str) -> None:
+                # Lets a message that arrives mid-turn be handed to this
+                # running session instead of cancelling it.
+                bot_data.setdefault("live_sessions", {})[key] = thread_id
+
             reply = await respond(
                 messages,
                 on_tool_use=on_tool_use,
                 on_text=on_text,
                 on_thinking=on_thinking,
                 on_tool_result=on_tool_result,
+                on_session=on_session,
                 **cfg,
             )
         except asyncio.CancelledError:
@@ -1090,42 +1097,34 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         running: dict = bot_data["running_turns"]
         swap_lock = _session_lock(bot_data, chat.id, thread_id)
 
-        # Wait for a running turn rather than killing it, unless this message
-        # actually says to stop. Long work (triage, a Beeper sweep) runs as a
-        # turn, so cancelling on every message means any passing remark
-        # destroys an hour of it. Waiting is bounded, so a wedged turn still
-        # yields the chat back.
+        # A message that arrives mid-turn is steering, not a fresh request:
+        # hand it to the running session so the agent folds it into what it is
+        # already doing, exactly as a new message does in a Claude Code
+        # session. Nothing is cancelled, nothing is held, and nothing has to
+        # guess from the wording what the message meant — which is what both
+        # the earlier keyword lists were doing, and why they kept being wrong.
         prev = running.get(key)
-        if prev is not None and not prev.done() and not _is_stop_request(text):
-            started = bot_data.get("turn_started", {}).get(key)
-            if started is not None:
-                seconds = int(asyncio.get_running_loop().time() - started)
-                elapsed = f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
-            else:
-                elapsed = "a while"
-            log.info(
-                "holding follow-up while a turn runs chat=%s thread=%s",
-                chat.id,
-                thread_id,
-            )
-            try:
-                await message.reply_text(
-                    f"Still on the previous job ({elapsed}) — I'll answer this "
-                    f"straight after. Say \u201cstop\u201d if you'd rather I drop it."
-                )
-            except Exception:
-                log.exception("failed to acknowledge a held follow-up")
-            # Waiting on the task does not cancel it, and a timeout here leaves
-            # it running: the interrupt below is then the deliberate fallback.
-            await asyncio.wait({prev}, timeout=FOLLOWUP_WAIT_SECONDS)
-            if not prev.done():
+        if prev is not None and not prev.done():
+            live_session = bot_data.get("live_sessions", {}).get(key)
+            if live_session and await codex_backend.steer(live_session, text):
                 log.info(
-                    "follow-up waited %ss; interrupting the turn after all "
+                    "steered a mid-turn message into the running session "
                     "chat=%s thread=%s",
-                    FOLLOWUP_WAIT_SECONDS,
                     chat.id,
                     thread_id,
                 )
+                _mark_handled(bot_data, update.update_id)
+                return
+            # No session to steer (the turn may not have reported one yet) or
+            # this Codex build would not take it. Wait briefly rather than
+            # destroying the work, then interrupt as a last resort.
+            if not _is_stop_request(text):
+                log.info(
+                    "no steerable session; holding follow-up chat=%s thread=%s",
+                    chat.id,
+                    thread_id,
+                )
+                await asyncio.wait({prev}, timeout=FOLLOWUP_WAIT_SECONDS)
 
         async with swap_lock:
             prev = running.get(key)
@@ -1145,6 +1144,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if running.get(key) is task:
                 running.pop(key, None)
                 bot_data["turn_started"].pop(key, None)
+                # The session is finished; steering into it would silently go
+                # nowhere, so forget the id rather than leave a stale one.
+                bot_data.get("live_sessions", {}).pop(key, None)
     else:
         # Legacy: serialize turns within a session — a follow-up waits for the
         # prior turn rather than interrupting it.
