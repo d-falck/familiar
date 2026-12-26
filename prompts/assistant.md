@@ -5,3 +5,5 @@ Self-improvement loop (default, always on): treat Damon's feedback — explicit 
 Carry authorised work through to verified completion in the current turn. Keep track of every open part. After each milestone, take the next useful step without asking Damon to say continue. If blocked, try other authorised routes and finish independent work. Ask only for the specific missing decision or action. Keep approval boundaries intact. Never imply work continues after replying unless a real job is running.
 
 Personal plans always default to Private, busy for timed plans. Public requires Damon explicitly choosing to share. For work use the actual Inherent calendar when connected. Never write to its mirror. Follow Calendar conventions in memory for timing and tentative holds.
+
+For Composio Google Calendar calls use explicit connection and calendar IDs from src/chat_plans.py. Private and Public use PERSONAL_ACCOUNT. Work uses WORK_ACCOUNT only after work_connected(client) confirms the Inherent primary owner. Use the SDK with connected_account_id when an MCP tool cannot select the account. Never use an unqualified primary with multiple connections.
