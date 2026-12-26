@@ -74,6 +74,10 @@ on:
         description: "Run one throwaway Claude turn, pass/fail only: true/false"
         required: false
         default: "false"
+      probe_turn:
+        description: "One throwaway turn through her real code, pass/fail only: true/false"
+        required: false
+        default: "false"
       probe_cause:
         description: "Match fixed failure phrases in recent logs: true/false"
         required: false
@@ -513,3 +517,13 @@ jobs:
           flyctl logs --no-tail -a iris-familiar > r.txt 2>&1 || true
           echo "limit reset wording:"
           grep -oiE 'try again (at|in) ([A-Z][a-z]{2} [0-9]{1,2}(st|nd|rd|th)?,? ?([0-9]{4})? ?)?[0-9]{1,2}(:[0-9]{2})? ?(AM|PM|days?|hours?|minutes?)?' r.txt | sort | uniq -c || true
+
+      # One turn through her deployed agent.respond ("reply ok"). Prints
+      # booleans, a length and a model id. base64 is only for quoting; the
+      # decoded source is in the commit message.
+      - name: Real turn
+        if: ${{ inputs.probe_turn == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'grep -c UsageLimitError /app/src/agent.py; echo CmltcG9ydCBhc3luY2lvLCBvcywgc3lzLCBsb2dnaW5nLCBzcWxpdGUzCm9zLmNoZGlyKCIvYXBwIik7IHN5cy5wYXRoLmluc2VydCgwLCAiL2FwcC9zcmMiKQppbXBvcnQgYWdlbnQsIGNsYXVkZV9iYWNrZW5kCnVzZWQ9W10KcmVhbD1jbGF1ZGVfYmFja2VuZC5ydW4KYXN5bmMgZGVmIHNweSgqYSwgKiprKToKICAgIHVzZWQuYXBwZW5kKGtbIm1vZGVsIl0pOyByZXR1cm4gYXdhaXQgcmVhbCgqYSwgKiprKQpjbGF1ZGVfYmFja2VuZC5ydW49c3B5CmFzeW5jIGRlZiBtYWluKCk6CiAgICB0cnk6CiAgICAgICAgcj1hd2FpdCBhc3luY2lvLndhaXRfZm9yKGFnZW50LnJlc3BvbmQoW3sicm9sZSI6InVzZXIiLCJjb250ZW50IjoiQ29ubmVjdGlvbiB0ZXN0LiBVc2Ugbm8gdG9vbHMuIFJlcGx5IHdpdGggb25seSB0aGUgd29yZCBvayJ9XSwKICAgICAgICAgIGJhY2tlbmQ9ImNvZGV4IiwgbW9kZWw9b3MuZW52aXJvbi5nZXQoIkNPREVYX01PREVMIiksIG1jcF9zZXJ2ZXJzPXt9LCBtZW1vcnlfcGF0aD1vcy5lbnZpcm9uWyJNRU1PUllfUEFUSCJdLAogICAgICAgICAgcGVyc29uYV9wYXRoPW9zLmVudmlyb25bIlBFUlNPTkFfUEFUSCJdLCBoaXN0b3J5X3BhdGg9b3MuZW52aXJvblsiSElTVE9SWV9EQl9QQVRIIl0pLCA3NSkKICAgICAgICBwcmludCgiVFVSTiBpc19vayIsIHIuc3RyaXAoKS5sb3dlcigpLnN0YXJ0c3dpdGgoIm9rIiksICJsZW5ndGgiLCBsZW4ociksICJhbnN3ZXJlZF9ieSIsIHVzZWQgb3IgImNvZGV4IikKICAgIGV4Y2VwdCBCYXNlRXhjZXB0aW9uIGFzIGU6CiAgICAgICAgcHJpbnQoIlRVUk4gZmFpbGVkIiwgdHlwZShlKS5fX25hbWVfXykKYXN5bmNpby5ydW4obWFpbigpKQpwcmludCgiSk9CU19UQUJMRSIsIHNxbGl0ZTMuY29ubmVjdCgiZmlsZTovZGF0YS9oaXN0b3J5LnNxbGl0ZT9tb2RlPXJvIix1cmk9VHJ1ZSkuZXhlY3V0ZSgic2VsZWN0IGNvdW50KCopIGZyb20gc3FsaXRlX21hc3RlciB3aGVyZSBuYW1lPSdqb2JzJyIpLmZldGNob25lKClbMF0pCg== | base64 -d | /app/.venv/bin/python - 2>/dev/null | grep -E \"^(TURN|JOBS_TABLE)\"; /app/.venv/bin/python /app/src/job_cli.py status >/dev/null 2>&1; echo job_cli_exit=\$?'" || true
