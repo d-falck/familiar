@@ -269,7 +269,7 @@ async def run(
     on_text: Callable[[str], Awaitable[None]] | None = None,
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
-    on_session: Callable[[str], Awaitable[None]] | None = None,
+    on_steerable: Callable[..., Awaitable[None]] | None = None,
 ) -> str:
     sweep_stale_homes()
     available = free_mb()
@@ -297,7 +297,7 @@ async def run(
             full_prompt, model, final_file, workdir, env,
             images=_recent_image_paths(messages),
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
-            on_session=on_session,
+            on_steerable=on_steerable,
         )
     finally:
         shutil.rmtree(codex_home, ignore_errors=True)
@@ -305,7 +305,7 @@ async def run(
 
 async def _run_proc(
     full_prompt, model, final_file, workdir, env,
-    *, images=(), on_tool_use, on_text, on_thinking, on_session=None,
+    *, images=(), on_tool_use, on_text, on_thinking, on_steerable=None,
 ) -> str:
     image_args: list[str] = []
     for image in images:
@@ -326,7 +326,7 @@ async def _run_proc(
         return await _drive_proc(
             proc, full_prompt, final_file,
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
-            on_session=on_session,
+            on_steerable=on_steerable,
         )
     except BaseException:
         # CancelledError (interrupt-on-send), the idle-timeout RuntimeError,
@@ -338,7 +338,7 @@ async def _run_proc(
 
 async def _drive_proc(
     proc, full_prompt, final_file,
-    *, on_tool_use, on_text, on_thinking, on_session=None,
+    *, on_tool_use, on_text, on_thinking, on_steerable=None,
 ) -> str:
     # stderr is a pipe nobody read until the process exited. Codex can emit
     # more than the 64KB pipe buffer holds (MCP connection noise, warnings),
@@ -401,14 +401,18 @@ async def _drive_proc(
             log.info("[codex non-json] %s", line[:500])
             continue
         log.info("[codex event] %s", line[:500])
-        if on_session is not None and not reported_session:
+        if on_steerable is not None and not reported_session:
             thread_id = _extract_thread_id(event)
             if thread_id:
                 reported_session = True
+
+                async def _send(text: str, _tid: str = thread_id) -> bool:
+                    return await steer(_tid, text)
+
                 try:
-                    await on_session(thread_id)
+                    await on_steerable(_send)
                 except Exception:
-                    log.exception("on_session callback failed")
+                    log.exception("on_steerable callback failed")
         _track_tool(event, in_flight)
         await _dispatch_event(
             event, on_tool_use=on_tool_use, on_text=_on_text, on_thinking=on_thinking
