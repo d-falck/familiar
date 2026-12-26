@@ -431,14 +431,15 @@ jobs:
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 1; git fetch -q origin; echo AHEAD; git log --oneline origin/main..HEAD; echo DIRTY; git status --porcelain | head -5; echo PUSHING; git push origin HEAD:main 2>&1 | tail -5'"
 
       # Can a running turn accept a new user message as steering, the way a
-      # Claude Code session does? Prints CLI help and SDK capability only.
+      # Claude Code session does? `codex queue` suggests yes. Prints CLI help
+      # and the first few event lines of a throwaway run whose only prompt is
+      # "say ok", so no real conversation content appears.
       - name: Steering support in the backends
         if: ${{ inputs.probe_steering == 'true' }}
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
-          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'echo ===QUEUE===; codex queue --help 2>&1 | head -30; echo ===SESSION_ID_IN_STREAM===; w=$(mktemp -d); cd $w; printf "say ok" | CODEX_HOME=/data/iris-codex-login timeout 90 codex exec --json -m gpt-6.2-sol - 2>/dev/null | head -3 | python3 -c "import sys,json
-for line in sys.stdin:
-    try: e=json.loads(line)
-    except Exception: continue
-    print(e.get(\"type\"), sorted(e.keys()), sorted((e.get(\"item\") or {}).keys())[:6])"; cd /; rm -rf $w'" || true
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'echo ===QUEUE===; codex queue --help 2>&1 | head -30; echo ===RESUME===; codex exec resume --help 2>&1 | head -20'" || true
+          echo "::group::first event lines of a throwaway run (prompt is \"say ok\")"
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'w=\$(mktemp -d); cd \$w; printf \"say ok\" | CODEX_HOME=/data/iris-codex-login timeout 90 codex exec --json -m gpt-6.2-sol - 2>/dev/null | head -2 | cut -c1-400; cd /; rm -rf \$w'" || true
+          echo "::endgroup::"
