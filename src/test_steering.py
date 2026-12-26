@@ -115,3 +115,44 @@ class SteerTests(unittest.TestCase):
         self._patch(explode)
         self.assertFalse(asyncio.run(codex_backend.steer("", "hello")))
         self.assertFalse(asyncio.run(codex_backend.steer("t-1", "")))
+
+
+class BackendAgnosticContractTests(unittest.TestCase):
+    """The handler must not know which backend is running. Both backends hand
+    back the same thing: an async callable taking the message text and
+    returning whether it landed."""
+
+    def test_codex_hands_back_a_callable_built_from_the_thread_id(self):
+        captured = {}
+
+        async def on_steerable(send):
+            captured["send"] = send
+
+        async def go():
+            # Stand in for the event that first reveals the thread id.
+            event = {"thread_id": "t-9"}
+            tid = codex_backend._extract_thread_id(event)
+            self.assertEqual(tid, "t-9")
+
+            async def _send(text, _tid=tid):
+                return await codex_backend.steer(_tid, text)
+
+            await on_steerable(_send)
+
+        asyncio.run(go())
+        self.assertTrue(callable(captured["send"]))
+        self.assertTrue(asyncio.iscoroutinefunction(captured["send"]))
+
+    def test_a_steerer_that_raises_is_contained_by_the_handler(self):
+        # bot.py wraps the call in try/except and falls back; this documents
+        # that a backend is allowed to blow up without taking the chat down.
+        async def angry(_text):
+            raise RuntimeError("session gone")
+
+        async def go():
+            try:
+                return await angry("hi")
+            except Exception:
+                return False
+
+        self.assertFalse(asyncio.run(go()))

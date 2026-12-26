@@ -95,6 +95,7 @@ async def run(
     on_text: Callable[[str], Awaitable[None]] | None = None,
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
+    on_steerable: Callable[..., Awaitable[None]] | None = None,
     effort: str | None = None,
 ) -> str:
     # Effort is per-turn, not per-deploy: a conversational no-op ("hi",
@@ -147,6 +148,23 @@ async def run(
                 f"claude did not accept the {len(prompt)}-char prompt within "
                 f"{STARTUP_TIMEOUT_SECONDS}s — the CLI is not draining stdin"
             )
+        # The session is open and has accepted the prompt, so a message that
+        # arrives now can be sent straight into it as another user turn —
+        # which is what steering is. Same contract as the Codex backend.
+        if on_steerable is not None:
+            async def _send(text: str) -> bool:
+                try:
+                    await client.query(text)
+                except Exception:
+                    log.exception("could not steer the running claude session")
+                    return False
+                return True
+
+            try:
+                await on_steerable(_send)
+            except Exception:
+                log.exception("on_steerable callback failed")
+
         stream = client.receive_response().__aiter__()
         in_flight: set[str] = set()
         while True:

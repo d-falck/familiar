@@ -985,10 +985,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 interrupted.discard((chat.id, thread_id))
                 messages = messages + [{"role": "user", "content": INTERRUPTION_NOTE}]
 
-            async def on_session(thread_id: str) -> None:
+            async def on_steerable(send) -> None:
                 # Lets a message that arrives mid-turn be handed to this
-                # running session instead of cancelling it.
-                bot_data.setdefault("live_sessions", {})[key] = thread_id
+                # running session instead of cancelling it. The backend
+                # decides how; the handler just calls this.
+                bot_data.setdefault("steerers", {})[key] = send
 
             reply = await respond(
                 messages,
@@ -996,7 +997,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 on_text=on_text,
                 on_thinking=on_thinking,
                 on_tool_result=on_tool_result,
-                on_session=on_session,
+                on_steerable=on_steerable,
                 **cfg,
             )
         except asyncio.CancelledError:
@@ -1105,8 +1106,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # the earlier keyword lists were doing, and why they kept being wrong.
         prev = running.get(key)
         if prev is not None and not prev.done():
-            live_session = bot_data.get("live_sessions", {}).get(key)
-            if live_session and await codex_backend.steer(live_session, text):
+            send_to_running_turn = bot_data.get("steerers", {}).get(key)
+            steered = False
+            if send_to_running_turn is not None:
+                try:
+                    steered = await send_to_running_turn(text)
+                except Exception:
+                    log.exception("steering the running turn failed")
+            if steered:
                 log.info(
                     "steered a mid-turn message into the running session "
                     "chat=%s thread=%s",
@@ -1115,8 +1122,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 )
                 _mark_handled(bot_data, update.update_id)
                 return
-            # No session to steer (the turn may not have reported one yet) or
-            # this Codex build would not take it. Wait briefly rather than
+            # Nothing to steer yet (the turn may not have opened its session)
+            # or the backend would not take it. Wait briefly rather than
             # destroying the work, then interrupt as a last resort.
             if not _is_stop_request(text):
                 log.info(
@@ -1146,7 +1153,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 bot_data["turn_started"].pop(key, None)
                 # The session is finished; steering into it would silently go
                 # nowhere, so forget the id rather than leave a stale one.
-                bot_data.get("live_sessions", {}).pop(key, None)
+                bot_data.get("steerers", {}).pop(key, None)
     else:
         # Legacy: serialize turns within a session — a follow-up waits for the
         # prior turn rather than interrupting it.
