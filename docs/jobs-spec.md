@@ -37,7 +37,8 @@ Everything that went wrong this week follows from that:
 | Sweep lost on restart | Nothing recorded that a job was running, or how far it got |
 | 23:36 voice notes lost | Reply state lived only in the poll offset and in memory |
 
-Steering (#10, #11) made the collision survivable. It did not remove it:
+Steering works on Claude only: a running `codex exec` never reads
+`codex queue`, so #10 lost messages and was removed. Even where it works:
 your message still arrives at an agent that is mid-sweep and answers when
 it chooses, there is still no job status, and a restart still loses the work.
 

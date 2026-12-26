@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from prompt import render_transcript
+from refusal import is_limit_message
 
 log = logging.getLogger(__name__)
 
@@ -170,66 +171,6 @@ def _track_tool(event: dict, in_flight: set) -> None:
         in_flight.discard(key)
 
 
-# `codex queue --thread <id> --message <text>` puts a message into a session
-# that is already running, which is how a new instruction reaches a turn in
-# flight instead of cancelling it. The id arrives in the event stream; its
-# exact key has moved between Codex versions, so look in the obvious places
-# rather than pinning one.
-_THREAD_ID_KEYS = ("thread_id", "session_id", "conversation_id", "threadId", "sessionId")
-
-
-def _extract_thread_id(event: dict) -> str | None:
-    for key in _THREAD_ID_KEYS:
-        value = event.get(key)
-        if isinstance(value, str) and value:
-            return value
-    for nested in (event.get("thread"), event.get("session"), event.get("item")):
-        if isinstance(nested, dict):
-            for key in ("id", *_THREAD_ID_KEYS):
-                value = nested.get(key)
-                if isinstance(value, str) and value:
-                    return value
-    return None
-
-
-async def steer(thread_id: str, message: str, *, timeout: float = 20.0) -> bool:
-    """Deliver a message into a running Codex session. True if it landed.
-
-    False means the caller must fall back: the session may have finished, or
-    this Codex build may not accept the queue. Never raises.
-    """
-    if not thread_id or not message:
-        return False
-    login_home = Path(os.environ.get("CODEX_CHATGPT_HOME", "/data/iris-codex-login"))
-    env = {**os.environ}
-    if (login_home / "auth.json").is_file():
-        env["CODEX_HOME"] = str(login_home)
-        env.pop("CODEX_API_KEY", None)
-        env.pop("OPENAI_API_KEY", None)
-    elif os.environ.get("OPENAI_API_KEY"):
-        env["CODEX_API_KEY"] = os.environ["OPENAI_API_KEY"]
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "codex", "queue", "--thread", thread_id, "--message", message,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=env,
-        )
-    except OSError:
-        log.exception("could not start codex queue")
-        return False
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout)
-    except (TimeoutError, asyncio.TimeoutError):
-        proc.kill()
-        log.warning("codex queue timed out after %ss", timeout)
-        return False
-    if proc.returncode != 0:
-        log.info("codex queue refused the message (exit %s)", proc.returncode)
-        return False
-    return True
-
-
 async def _dispatch_event(
     event: dict,
     *,
@@ -257,6 +198,29 @@ async def _dispatch_event(
         log.error("codex error event: %s", event.get("message"))
 
 
+class UsageLimitError(RuntimeError):
+    """The Codex plan is out of quota.
+
+    ``work_started`` says whether the turn had already run a tool. If it had,
+    replaying it on another backend could repeat a real action.
+    """
+
+    def __init__(self, message: str, *, work_started: bool):
+        super().__init__(message)
+        self.work_started = work_started
+
+
+def _error_detail(event: dict) -> str | None:
+    """The message in a failure event. Codex reports quota and API failures
+    here, on stdout; stderr is usually empty when it exits 1."""
+    if event.get("type") == "error":
+        return event.get("message")
+    if event.get("type") == "turn.failed":
+        error = event.get("error")
+        return error.get("message") if isinstance(error, dict) else error
+    return None
+
+
 async def run(
     messages: list[dict],
     *,
@@ -269,7 +233,6 @@ async def run(
     on_text: Callable[[str], Awaitable[None]] | None = None,
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
-    on_steerable: Callable[..., Awaitable[None]] | None = None,
 ) -> str:
     sweep_stale_homes()
     available = free_mb()
@@ -297,7 +260,6 @@ async def run(
             full_prompt, model, final_file, workdir, env,
             images=_recent_image_paths(messages),
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
-            on_steerable=on_steerable,
         )
     finally:
         shutil.rmtree(codex_home, ignore_errors=True)
@@ -305,7 +267,7 @@ async def run(
 
 async def _run_proc(
     full_prompt, model, final_file, workdir, env,
-    *, images=(), on_tool_use, on_text, on_thinking, on_steerable=None,
+    *, images=(), on_tool_use, on_text, on_thinking,
 ) -> str:
     image_args: list[str] = []
     for image in images:
@@ -329,7 +291,6 @@ async def _run_proc(
         return await _drive_proc(
             proc, full_prompt, final_file,
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
-            on_steerable=on_steerable,
         )
     except BaseException:
         # CancelledError (interrupt-on-send), the idle-timeout RuntimeError,
@@ -341,7 +302,7 @@ async def _run_proc(
 
 async def _drive_proc(
     proc, full_prompt, final_file,
-    *, on_tool_use, on_text, on_thinking, on_steerable=None,
+    *, on_tool_use, on_text, on_thinking,
 ) -> str:
     # stderr is a pipe nobody read until the process exited. Codex can emit
     # more than the 64KB pipe buffer holds (MCP connection noise, warnings),
@@ -374,7 +335,8 @@ async def _drive_proc(
         )
 
     last_text = ""
-    reported_session = False
+    failure = ""
+    work_started = False
 
     async def _on_text(text: str) -> None:
         nonlocal last_text
@@ -406,18 +368,10 @@ async def _drive_proc(
             log.info("[codex non-json] %s", line[:500])
             continue
         log.info("[codex event] %s", line[:500])
-        if on_steerable is not None and not reported_session:
-            thread_id = _extract_thread_id(event)
-            if thread_id:
-                reported_session = True
-
-                async def _send(text: str, _tid: str = thread_id) -> bool:
-                    return await steer(_tid, text)
-
-                try:
-                    await on_steerable(_send)
-                except Exception:
-                    log.exception("on_steerable callback failed")
+        failure = str(_error_detail(event) or "") or failure
+        item_type = (event.get("item") or {}).get("type")
+        if item_type and item_type not in ("reasoning", "agent_message", "error"):
+            work_started = True
         _track_tool(event, in_flight)
         await _dispatch_event(
             event, on_tool_use=on_tool_use, on_text=_on_text, on_thinking=on_thinking
@@ -434,13 +388,19 @@ async def _drive_proc(
     if proc.returncode != 0:
         stderr = b"".join(stderr_chunks).decode(errors="replace").strip()
         log.error("codex exited %s: %s", proc.returncode, stderr[:2000])
+        if is_limit_message(failure) or "usage limit" in failure.lower():
+            # Even if some text came out first: that was a progress note, not
+            # an answer.
+            raise UsageLimitError(
+                f"codex usage limit reached: {failure[:500]}", work_started=work_started
+            )
         # A hard exit with nothing produced is almost always auth or billing
         # (this is how the last Codex attempt died: the account had no model
         # quota). Raising surfaces the real cause in the chat instead of the
         # generic "that turn produced no reply" fallback, which sent us
         # hunting through Fly logs.
         if not reply:
-            detail = stderr.splitlines()[-1] if stderr else "no stderr"
+            detail = failure or (stderr.splitlines()[-1] if stderr else "no stderr")
             raise RuntimeError(f"codex exited {proc.returncode}: {detail[:500]}")
 
     return reply or "(no response)"
