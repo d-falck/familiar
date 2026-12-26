@@ -1592,15 +1592,10 @@ async def _run() -> None:
     async def _run_job(job: dict) -> None:
         job_id, kind = job["id"], job["kind"]
         chat_id, thread_id = job["chat_id"], job["thread_id"]
-        resumed = job["attempts"] > 1
         try:
-            await _say(
-                chat_id, thread_id,
-                f"Picking job #{job_id} ({kind}) back up after a restart."
-                if resumed else
-                f"Started {kind} as job #{job_id}. Carry on talking to me — "
-                f"I'll report back, and you can ask how it's going any time.",
-            )
+            # The chat turn acknowledges the request. A worker pickup or
+            # restart is internal and can happen before that reply arrives.
+            log.info("running job #%s (%s), attempt %s", job_id, kind, job["attempts"])
             messages = [{
                 "role": "user",
                 "content": JOB_PREAMBLE.format(id=job_id, kind=kind) + job["prompt"],
