@@ -66,6 +66,10 @@ on:
         description: "Push her finished commit from the machine to main: true/false"
         required: false
         default: "false"
+      probe_jobs:
+        description: "Verify the job system is live (read-only): true/false"
+        required: false
+        default: "false"
       probe_error:
         description: "Count exception class names in recent logs: true/false"
         required: false
@@ -467,3 +471,14 @@ jobs:
           grep -coE 'respond failed' e.txt || true
           grep -oE '(respond failed|scheduled check-in failed|on_steerable callback failed|could not steer|steering the running turn failed|failed to answer a dropped message|could not look for unanswered messages|chat plans failed|plan sweep failed)' e.txt | sort | uniq -c | sort -rn || true
           echo "::endgroup::"
+
+      # Read-only check that the job system actually works in production:
+      # runs `job_cli status`, which only reads. Prints exit codes and the
+      # tool's own output, which is job ids, kinds and statuses — never a
+      # prompt, a result or any conversation text.
+      - name: Job system is live
+        if: ${{ inputs.probe_jobs == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /app; echo cwd=\$(pwd); ls src/job_cli.py src/job_store.py 2>&1 | head -3; echo ---; cd /app/src && /app/.venv/bin/python -m job_cli status 2>&1 | head -5; echo exit=\$?'" || true
