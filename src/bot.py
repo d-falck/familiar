@@ -127,7 +127,10 @@ JOB_PREAMBLE = (
     "progress --id {id} --text \"...\"` so he can ask how it is going "
     "without interrupting you. Your final message is what gets sent to him: "
     "make it the result, keep it short, and reply with the silence sentinel "
-    "if there is genuinely nothing worth sending.\n\n"
+    "if there is genuinely nothing worth sending. For triage, keep the "
+    "decision list in the report. In chat, explain the result and ask at "
+    "most one question about one item, with enough context to answer it. "
+    "Wait for Damon to answer before raising another decision.\n\n"
 )
 
 # A follow-up waits this long for the running turn before interrupting it
