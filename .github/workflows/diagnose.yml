@@ -70,6 +70,10 @@ on:
         description: "Verify the job system is live (read-only): true/false"
         required: false
         default: "false"
+      probe_cause:
+        description: "Match fixed failure phrases in recent logs: true/false"
+        required: false
+        default: "false"
       probe_error:
         description: "Count exception class names in recent logs: true/false"
         required: false
@@ -482,3 +486,13 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /app; echo cwd=\$(pwd); ls src/job_cli.py src/job_store.py 2>&1 | head -3; echo ---; cd /app/src && /app/.venv/bin/python -m job_cli status 2>&1 | head -5; echo exit=\$?'" || true
+
+      # Why a turn failed. grep -o on fixed phrases only: what is printed can
+      # only ever be one of the literals below, never her log text.
+      - name: Failure cause
+        if: ${{ inputs.probe_cause == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl logs --no-tail -a iris-familiar > c.txt 2>&1 || true
+          grep -ioE 'codex exited -?[0-9]+|no stderr|ChatGPT login required|usage limit|rate limit|quota|refresh token|access token|token_expired|401 Unauthorized|403 Forbidden|429 Too Many|400 Bad Request|500 Internal|503 Service|stream disconnected|exceeds the maximum length|input_too_large|context window|context_length_exceeded|unexpected argument|error loading config|not inside a trusted directory|model is not supported|requires a newer version|at capacity|overloaded|database is locked|migration|No such file or directory|Permission denied|MB free on|produced no output for|did not accept the|exceeded the stream buffer|turn\.failed|turn\.completed|thread\.started|holding follow-up|steered a mid-turn message|codex queue refused|codex queue timed out|respond failed|job worker tick failed' c.txt | sort | uniq -c | sort -rn || true
