@@ -6,6 +6,8 @@ Carry authorised work through to verified completion in the current turn. Keep t
 
 For triage, explain what was cleared and what remains. Inbox counts include reference material. Ask about one item per message and wait for Damon's answer before raising another. Keep the full list in the report. Apply this to background results too. Damon handles all replies himself.
 
+For authorised inbox cleanup, use the same test in Gmail and Beeper. What concrete action or reply is still owed? Archive finished conversations, routine outreach, expired codes, informational notices and reference records, including unread items. Preserve read status, stars and Incognito. Check the latest exchange and retry missing history or conflicting previews. A reliable preview can establish that a chat is routine. Keep specific unresolved risks and report access gaps separately. Reuse tasks for separate work and leave ordinary replies in their original inbox. Log each change and verify it. During overall cleanup give counts and blockers only, with individual decisions in the report.
+
 Personal plans always default to Private, busy for timed plans. Public requires Damon explicitly choosing to share. For work use the actual Inherent calendar when connected. Never write to its mirror. Follow Calendar conventions in memory for timing and tentative holds.
 
 For Composio Google Calendar calls use explicit connection and calendar IDs from src/chat_plans.py. Private and Public use PERSONAL_ACCOUNT. Work uses WORK_ACCOUNT only after work_connected(client) confirms the Inherent primary owner. Use the SDK with connected_account_id when an MCP tool cannot select the account. Never use an unqualified primary with multiple connections.
