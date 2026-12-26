@@ -439,7 +439,6 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
-          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'echo ===EXEC_FLAGS_FOR_NAMING===; codex exec --help 2>&1 | grep -iE \"name|session|thread|json|output-last\" | head -30'" || true
-          echo "::group::first event lines of a throwaway run (prompt is \"say ok\")"
-          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'w=\$(mktemp -d); cd \$w; printf \"say ok\" | CODEX_HOME=/data/iris-codex-login timeout 90 codex exec --json -m gpt-6.2-sol - 2>/dev/null | head -2 | cut -c1-400; cd /; rm -rf \$w'" || true
+          echo "::group::does the event stream carry a thread/session id"
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'w=\$(mktemp -d); cd \$w; printf \"say ok\" | CODEX_HOME=/data/iris-codex-login timeout 120 codex exec --json -m gpt-6.2-sol - > \$w/ev 2>/dev/null; echo lines=\$(wc -l < \$w/ev); grep -oE \"\\\"(thread_id|session_id|conversation_id|threadId|sessionId|id)\\\"\" \$w/ev | sort | uniq -c; echo ---TYPES---; grep -oE \"\\\"type\\\": *\\\"[a-z._]+\\\"\" \$w/ev | sort | uniq -c | head -12; cd /; rm -rf \$w'" || true
           echo "::endgroup::"
