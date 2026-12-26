@@ -1,7 +1,24 @@
 # Splitting jobs from chat turns
 
-Status: proposal, nothing built. Written 26 Dec 2026 after the week's
-incidents.
+Status: phases 1–2 built and deployed (26 Dec 2026). Phases 3–5 are not.
+
+- **Built:** the `jobs` table (`src/job_store.py`), the CLI she starts and
+  checks work with (`src/job_cli.py`), the worker loop and boot reclaim in
+  `bot.py`, and the instruction in `prompts/assistant.md` telling her to use
+  them.
+- **Not built:** the scheduler still runs triage inline rather than
+  enqueuing (phase 3); the Beeper sweep has no cursor, so a restart re-runs
+  it from the start rather than from a batch boundary (phase 4); the hold,
+  the interrupt path and the stop-word regex are still in place as the
+  steering fallback (phase 5) and should only be removed once jobs are
+  demonstrably being used.
+
+One decision was reversed during implementation: §4 recommended an MCP
+server, but the scheduler enqueues in Python and never goes through the
+start mechanism, so the CLI only covers conversational requests. That made
+it one testable file instead of changing the MCP wiring of both backends —
+worth more than the marginal reliability of tool-calling over a shell
+command, given she already drives git and deploys from a shell.
 
 ## 1. The problem, precisely
 

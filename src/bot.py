@@ -29,6 +29,7 @@ from telegram.ext import (
 )
 
 import codex_backend
+import job_store
 import context_window
 import control_centre
 import fast_path
@@ -112,6 +113,21 @@ _STOP_REQUEST = re.compile(
     r"^\s*(?:/stop|stop|cancel|abort|wait|hold on|hang on|no wait|"
     r"scrap that|forget it|never mind|nevermind|belay that)\b",
     re.IGNORECASE,
+)
+
+# Long work runs as a job, not as a turn: it never holds the conversation's
+# reply slot, its state is on disk, and a restart picks it up again.
+JOB_POLL_SECONDS = int(os.environ.get("JOB_POLL_SECONDS", "5"))
+MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))
+JOB_PREAMBLE = (
+    "[background job #{id} — {kind}]\n"
+    "You are running as a background job, not in the chat. Damon is not "
+    "waiting on this message and can keep talking to you in the meantime. "
+    "Record progress as you go with `python -m job_cli progress --id {id} "
+    "--text \"...\"` from /data/familiar/src so he can ask how it is going "
+    "without interrupting you. Your final message is what gets sent to him: "
+    "make it the result, keep it short, and reply with the silence sentinel "
+    "if there is genuinely nothing worth sending.\n\n"
 )
 
 # A follow-up waits this long for the running turn before interrupting it
@@ -1438,6 +1454,8 @@ async def _run() -> None:
     app.bot_data["cfg"] = respond_cfg
     app.bot_data["model_defaults"] = (default_backend, default_model)
     app.bot_data["model_override_path"] = model_override_path
+    jobs = job_store.JobStore(history_path)
+    app.bot_data["jobs"] = jobs
     app.bot_data["history"] = history
     app.bot_data["feedback"] = feedback
     app.bot_data["debug_chat_id"] = os.environ.get("DEBUG_CHAT_ID")
@@ -1549,6 +1567,93 @@ async def _run() -> None:
                 )
 
     asyncio.create_task(_answer_what_the_restart_dropped())
+
+    # Long work runs here rather than in the reply slot. A job posts into the
+    # conversation it was started from, so the chat keeps answering while it
+    # runs and "how's it going" is answered from the table instead of by
+    # interrupting the job to ask it.
+    async def _say(chat_id: int, thread_id: int, text: str) -> None:
+        try:
+            await send_markdown(
+                lambda body, pm: app.bot.send_message(
+                    chat_id=chat_id,
+                    message_thread_id=thread_id or None,
+                    text=body,
+                    parse_mode=pm,
+                ),
+                text,
+            )
+        except Exception:
+            log.exception("job could not send to chat=%s thread=%s", chat_id, thread_id)
+
+    async def _run_job(job: dict) -> None:
+        job_id, kind = job["id"], job["kind"]
+        chat_id, thread_id = job["chat_id"], job["thread_id"]
+        resumed = job["attempts"] > 1
+        try:
+            await _say(
+                chat_id, thread_id,
+                f"Picking job #{job_id} ({kind}) back up after a restart."
+                if resumed else
+                f"Started {kind} as job #{job_id}. Carry on talking to me — "
+                f"I'll report back, and you can ask how it's going any time.",
+            )
+            messages = [{
+                "role": "user",
+                "content": JOB_PREAMBLE.format(id=job_id, kind=kind) + job["prompt"],
+            }]
+            reply = await respond(messages, **respond_cfg)
+            undeliverable = undeliverable_reason(reply)
+            if undeliverable:
+                log.error("job #%s produced no sendable reply (%s)", job_id, undeliverable)
+                jobs.fail(job_id, f"no sendable reply: {undeliverable}")
+                return
+            jobs.finish(job_id, reply or "")
+            if is_silent(reply):
+                log.info("job #%s finished silently", job_id)
+                return
+            history.add_assistant(chat_id, reply, thread_id=thread_id)
+            await _say(chat_id, thread_id, reply)
+        except asyncio.CancelledError:
+            # Cancelled deliberately below; the row is already settled.
+            log.info("job #%s cancelled", job_id)
+            raise
+        except Exception as exc:
+            log.exception("job #%s failed", job_id)
+            jobs.fail(job_id, repr(exc))
+            await _say(
+                chat_id, thread_id,
+                f"Job #{job_id} ({kind}) hit an error and stopped. "
+                f"Ask me to retry it if you still want it.",
+            )
+
+    async def _job_worker() -> None:
+        in_flight: dict[int, asyncio.Task] = {}
+        try:
+            for orphan in jobs.reclaim_orphans():
+                log.info("job #%s was interrupted by a restart", orphan["id"])
+        except Exception:
+            log.exception("could not reclaim interrupted jobs")
+        while True:
+            await asyncio.sleep(JOB_POLL_SECONDS)
+            try:
+                for job_id, task in list(in_flight.items()):
+                    if task.done():
+                        in_flight.pop(job_id, None)
+                        continue
+                    row = jobs.get(job_id)
+                    if row is not None and row["status"] == job_store.CANCELLED:
+                        log.info("cancelling job #%s on request", job_id)
+                        task.cancel()
+                free = MAX_CONCURRENT_JOBS - len(in_flight)
+                if free <= 0:
+                    continue
+                for job in jobs.claim(limit=free):
+                    in_flight[job["id"]] = asyncio.create_task(_run_job(job))
+            except Exception:
+                log.exception("job worker tick failed")
+
+    asyncio.create_task(_job_worker())
 
     # HTTP server (always running so Fly's http_service has something to
     # route to — even if only /health). The /composio/webhook route is
