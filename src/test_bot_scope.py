@@ -21,7 +21,12 @@ SRC = Path(__file__).resolve().parent / "bot.py"
 
 # Helpers nested in `_run` that are started as tasks, so their names are only
 # resolved at runtime. Add to this list when another one is introduced.
-GUARDED = ("_answer_what_the_restart_dropped",)
+GUARDED = (
+    "_answer_what_the_restart_dropped",
+    "_say",
+    "_run_job",
+    "_job_worker",
+)
 
 
 def _module_bindings(tree):
