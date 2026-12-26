@@ -66,6 +66,10 @@ on:
         description: "Push her finished commit from the machine to main: true/false"
         required: false
         default: "false"
+      probe_steering:
+        description: "What input channels do the backends support: true/false"
+        required: false
+        default: "false"
       restart:
         description: "Restart the machine (clears a wedged turn): true/false"
         required: false
@@ -425,3 +429,12 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           flyctl ssh console -a iris-familiar -C "/bin/sh -c 'cd /data/familiar || exit 1; git fetch -q origin; echo AHEAD; git log --oneline origin/main..HEAD; echo DIRTY; git status --porcelain | head -5; echo PUSHING; git push origin HEAD:main 2>&1 | tail -5'"
+
+      # Can a running turn accept a new user message as steering, the way a
+      # Claude Code session does? Prints CLI help and SDK capability only.
+      - name: Steering support in the backends
+        if: ${{ inputs.probe_steering == 'true' }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl ssh console -a iris-familiar -C "/bin/sh -c 'echo ===SUBCOMMANDS===; codex --help 2>&1 | head -40; echo ===PROTO===; codex proto --help 2>&1 | head -25; echo ===EXEC===; codex exec --help 2>&1 | head -40'" || true
