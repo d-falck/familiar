@@ -170,6 +170,66 @@ def _track_tool(event: dict, in_flight: set) -> None:
         in_flight.discard(key)
 
 
+# `codex queue --thread <id> --message <text>` puts a message into a session
+# that is already running, which is how a new instruction reaches a turn in
+# flight instead of cancelling it. The id arrives in the event stream; its
+# exact key has moved between Codex versions, so look in the obvious places
+# rather than pinning one.
+_THREAD_ID_KEYS = ("thread_id", "session_id", "conversation_id", "threadId", "sessionId")
+
+
+def _extract_thread_id(event: dict) -> str | None:
+    for key in _THREAD_ID_KEYS:
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            return value
+    for nested in (event.get("thread"), event.get("session"), event.get("item")):
+        if isinstance(nested, dict):
+            for key in ("id", *_THREAD_ID_KEYS):
+                value = nested.get(key)
+                if isinstance(value, str) and value:
+                    return value
+    return None
+
+
+async def steer(thread_id: str, message: str, *, timeout: float = 20.0) -> bool:
+    """Deliver a message into a running Codex session. True if it landed.
+
+    False means the caller must fall back: the session may have finished, or
+    this Codex build may not accept the queue. Never raises.
+    """
+    if not thread_id or not message:
+        return False
+    login_home = Path(os.environ.get("CODEX_CHATGPT_HOME", "/data/iris-codex-login"))
+    env = {**os.environ}
+    if (login_home / "auth.json").is_file():
+        env["CODEX_HOME"] = str(login_home)
+        env.pop("CODEX_API_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
+    elif os.environ.get("OPENAI_API_KEY"):
+        env["CODEX_API_KEY"] = os.environ["OPENAI_API_KEY"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "codex", "queue", "--thread", thread_id, "--message", message,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError:
+        log.exception("could not start codex queue")
+        return False
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        proc.kill()
+        log.warning("codex queue timed out after %ss", timeout)
+        return False
+    if proc.returncode != 0:
+        log.info("codex queue refused the message (exit %s)", proc.returncode)
+        return False
+    return True
+
+
 async def _dispatch_event(
     event: dict,
     *,
@@ -209,6 +269,7 @@ async def run(
     on_text: Callable[[str], Awaitable[None]] | None = None,
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
+    on_session: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     sweep_stale_homes()
     available = free_mb()
@@ -236,6 +297,7 @@ async def run(
             full_prompt, model, final_file, workdir, env,
             images=_recent_image_paths(messages),
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
+            on_session=on_session,
         )
     finally:
         shutil.rmtree(codex_home, ignore_errors=True)
@@ -243,7 +305,7 @@ async def run(
 
 async def _run_proc(
     full_prompt, model, final_file, workdir, env,
-    *, images=(), on_tool_use, on_text, on_thinking,
+    *, images=(), on_tool_use, on_text, on_thinking, on_session=None,
 ) -> str:
     image_args: list[str] = []
     for image in images:
@@ -264,6 +326,7 @@ async def _run_proc(
         return await _drive_proc(
             proc, full_prompt, final_file,
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
+            on_session=on_session,
         )
     except BaseException:
         # CancelledError (interrupt-on-send), the idle-timeout RuntimeError,
@@ -275,7 +338,7 @@ async def _run_proc(
 
 async def _drive_proc(
     proc, full_prompt, final_file,
-    *, on_tool_use, on_text, on_thinking,
+    *, on_tool_use, on_text, on_thinking, on_session=None,
 ) -> str:
     # stderr is a pipe nobody read until the process exited. Codex can emit
     # more than the 64KB pipe buffer holds (MCP connection noise, warnings),
@@ -308,6 +371,7 @@ async def _drive_proc(
         )
 
     last_text = ""
+    reported_session = False
 
     async def _on_text(text: str) -> None:
         nonlocal last_text
@@ -337,6 +401,14 @@ async def _drive_proc(
             log.info("[codex non-json] %s", line[:500])
             continue
         log.info("[codex event] %s", line[:500])
+        if on_session is not None and not reported_session:
+            thread_id = _extract_thread_id(event)
+            if thread_id:
+                reported_session = True
+                try:
+                    await on_session(thread_id)
+                except Exception:
+                    log.exception("on_session callback failed")
         _track_tool(event, in_flight)
         await _dispatch_event(
             event, on_tool_use=on_tool_use, on_text=_on_text, on_thinking=on_thinking
