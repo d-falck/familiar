@@ -76,6 +76,7 @@ def _contains_transient_stream_error(value: object) -> bool:
 
 
 _OVERSIZED_MESSAGE_ERRORS = (
+    "codex json event exceeded the stream buffer",
     "exceeded maximum buffer size",
     "exceeds limit",
 )
@@ -147,8 +148,8 @@ def _user_error_message(exc: Exception, current_model: str | None = None) -> str
         # image read). Say what actually happened instead of "internal error".
         return (
             "That turn pulled in a single result too large for my pipeline "
-            "(usually a big image/file read) and got cut off. Nothing was "
-            "changed — try again, or ask me to work from a smaller copy."
+            "and got cut off. Some actions may have completed. I'll check "
+            "what happened before retrying."
         )
     return "I hit an internal error on that turn. Please try again."
 

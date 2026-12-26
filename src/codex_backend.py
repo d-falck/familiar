@@ -320,6 +320,9 @@ async def _run_proc(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        # Each JSON line can contain an entire tool result, including
+        # multiple copies of an email. asyncio defaults to 64 KiB.
+        limit=32 * 1024 * 1024,
         env=env,
     )
     try:
@@ -384,6 +387,8 @@ async def _drive_proc(
         window = _idle_timeout(len(in_flight))
         try:
             raw = await asyncio.wait_for(proc.stdout.readline(), timeout=window)
+        except ValueError as exc:
+            raise RuntimeError("Codex JSON event exceeded the stream buffer") from exc
         except asyncio.TimeoutError:
             proc.kill()
             raise RuntimeError(
