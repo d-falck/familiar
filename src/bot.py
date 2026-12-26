@@ -1533,7 +1533,7 @@ async def _run() -> None:
                     continue
                 history.add_assistant(chat_id, reply, thread_id=thread_id)
                 await send_markdown(
-                    lambda body, pm, _c=chat_id, _t=thread_id: telegram_bot.send_message(
+                    lambda body, pm, _c=chat_id, _t=thread_id: app.bot.send_message(
                         chat_id=_c,
                         message_thread_id=_t or None,
                         text=body,
