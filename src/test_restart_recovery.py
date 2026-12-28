@@ -63,3 +63,24 @@ class UnansweredSessionTests(unittest.TestCase):
 
     def test_an_empty_history_is_quiet(self):
         self.assertEqual(self.history.unanswered_sessions(time.time() - 60), [])
+
+    def test_hourly_check_leaves_pending_chat_to_the_reply_handler(self):
+        from bot import _scheduled_messages
+
+        self.history.add_user(42, "Damon", "Where am I going?")
+        self.history.add_assistant(42, "Holborn")
+        self.history.add_user(42, "Damon", "Did you add the holds?")
+        self.history.add_user(42, "Damon", "If not, why?")
+        direct = self.history.load_as_messages(42)
+        scheduled = _scheduled_messages(self.history, 42, "Check travel")
+        self.assertEqual(scheduled[:-1], direct[:-1])
+        self.assertIn("Check travel", scheduled[-1]["content"])
+        self.assertEqual(self.history.load_as_messages(42), direct)
+
+    def test_hourly_check_with_only_a_pending_question(self):
+        from bot import _scheduled_messages
+
+        self.history.add_user(42, "Damon", "Did you add the holds?")
+        scheduled = _scheduled_messages(self.history, 42, "Check travel")
+        self.assertEqual(len(scheduled), 1)
+        self.assertIn("Check travel", scheduled[0]["content"])

@@ -1241,6 +1241,24 @@ TRAVEL_CALENDAR = (
 )
 
 
+def _scheduled_messages(history, chat_id: int, prompt: str) -> list[dict]:
+    # History writes the user message before the chat handler starts. Consecutive
+    # user messages share one turn. Leave that entire pending turn to the handler.
+    messages = history.load_as_messages(chat_id)
+    if messages and messages[-1]["role"] == "user":
+        messages.pop()
+    messages = context_window.trim(messages)
+    messages.append({
+        "role": "user",
+        "content": (
+            f"{prompt}\n\nThis is an independent scheduled check. Treat earlier "
+            "chat as background only. Never answer or continue a chat request "
+            "on this check. Send only a notification allowed by this schedule."
+        ),
+    })
+    return messages
+
+
 async def _run_scheduler(
     *,
     interval_seconds: int,
@@ -1317,8 +1335,7 @@ async def _run_scheduler(
             ratings = feedback.recent_summary() if feedback is not None else ""
             if ratings:
                 prompt = f"{prompt}\n\n{ratings}"
-            messages = context_window.trim(history.load_as_messages(chat_id))
-            messages.append({"role": "user", "content": prompt})
+            messages = _scheduled_messages(history, chat_id, prompt)
             reply = await respond(messages, **respond_cfg)
             undeliverable = undeliverable_reason(reply)
             if undeliverable:
