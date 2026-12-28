@@ -1,0 +1,163 @@
+import copy
+import json
+import tempfile
+from pathlib import Path
+import unittest
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import chat_plans as plans
+
+
+class CalendarOptions(unittest.TestCase):
+    def setUp(self):
+        self.state = {"plans": {}, "outbox": []}
+        self.now = datetime.fromisoformat("2026-12-28T19:00:00+00:00")
+        self.messages = [
+            {"me": False, "text": "Are we meeting up?", "time": "2026-12-28T14:06:33+00:00"},
+            {"me": True, "text": "hey! yes any chance you are still around on the 2nd? "
+             "otherwise 31st mid-late afternoon could likely work", "time": "2026-12-28T15:42:56+00:00"},
+            {"me": True, "text": "or 1st evening!", "time": "2026-12-28T17:53:25+00:00"},
+        ]
+        self.options = [
+            dict(title="Meet Maxi Purewal", day=day, start="", end="", place="", accept=index,
+                 evidence=index, date_quote=quote, scope="personal", sole=False, tentative=True,
+                 window=window, before="")
+            for day, quote, index, window in [
+                ("2027-01-02", "2nd", 1, "unknown"),
+                ("2026-12-31", "31st", 1, "late_afternoon"),
+                ("2027-01-01", "1st", 2, "short_evening"),
+            ]
+        ]
+        self.events = {}
+        self.client = SimpleNamespace(tools=SimpleNamespace(proxy=self.delete))
+        self.writes = []
+        for name, value in (("classify", self.classify), ("calendar_events", self.calendar),
+                            ("call", self.write), ("save", lambda state: None),
+                            ("work_connected", lambda client: False)):
+            mock = patch.object(plans, name, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def classify(self, messages, now, pending):
+        return copy.deepcopy(self.result)
+
+    def calendar(self, client, day, use_work):
+        return [(plans.PRIVATE, self.events[str(day)])] if str(day) in self.events else []
+
+    def write(self, client, tool, **args):
+        self.assertEqual(args["calendar_id"], plans.PRIVATE)
+        self.assertEqual(args["send_updates"], "none")
+        self.assertNotIn("attendees", args)
+        self.writes.append(tool)
+        if tool.endswith("CREATE_EVENT"):
+            self.assertFalse(args["create_meeting_room"])
+            self.assertTrue(args["exclude_organizer"])
+            start = args.get("start_datetime", args.get("start_date"))
+            end = args.get("end_datetime", args.get("end_date"))
+            field = "dateTime" if "start_datetime" in args else "date"
+            day = start[:10]
+            self.assertNotIn(day, self.events)
+            event = {"id": day, "extendedProperties": args["extended_properties"]}
+        else:
+            self.assertTrue(tool.endswith("PATCH_EVENT"))
+            start, end = args["start_time"], args["end_time"]
+            field = "dateTime"
+            day = args["event_id"]
+            event = self.events[day]
+        event.update(start={field: start}, end={field: end}, summary=args["summary"],
+                     transparency=args["transparency"], etag=str(len(self.writes)))
+        self.events[day] = event
+        return event
+
+    def delete(self, **args):
+        self.assertEqual(args["method"], "DELETE")
+        self.assertEqual(args["connected_account_id"], plans.PERSONAL_ACCOUNT)
+        day = args["endpoint"].split("/")[-1]
+        self.assertEqual(args["parameters"][0]["value"], self.events[day]["etag"])
+        del self.events[day]
+        self.writes.append("DELETE")
+        return SimpleNamespace(status=204)
+
+    def run_scan(self, result):
+        self.result = result
+        plans.record(self.client, self.state, "b30", str(len(self.messages)),
+                     self.messages, "Messenger", self.now)
+
+    def confirm(self, text="Yes, let's do the 1st at 7pm!"):
+        self.messages.append({"me": False, "text": text, "time": "2026-12-28T19:10:00+00:00"})
+        selected = dict(self.options[2], tentative=False, start="19:00", end="21:00")
+        self.run_scan({"options": [selected], "resolution": {
+            "quote": text, "release": ["2026-12-31", "2027-01-02"]}})
+
+    def test_separate_options_and_replay(self):
+        self.run_scan({"options": self.options[:2]})
+        self.run_scan({"options": self.options})
+        self.run_scan({"options": self.options})
+        self.assertEqual(len(self.writes), 3)
+        self.assertEqual(len(self.state["outbox"]), 3)
+        for day, start, end in [("2026-12-31", "15:00", "17:00"), ("2027-01-01", "18:00", "21:00")]:
+            event = self.events[day]
+            self.assertEqual(event["start"]["dateTime"][11:16], start)
+            self.assertEqual(event["end"]["dateTime"][11:16], end)
+            self.assertEqual(event["transparency"], "opaque")
+            self.assertEqual(event["extendedProperties"]["private"]["iris_plan"], plans.digest("b30" + day))
+        self.assertEqual(self.events["2027-01-02"]["transparency"], "transparent")
+        self.assertEqual(self.events["2027-01-02"]["end"], {"date": "2027-01-03"})
+
+    def test_existing_markers_and_resolution(self):
+        self.run_scan({"options": self.options})
+        self.state = {"plans": {}, "outbox": []}
+        self.run_scan({"options": self.options})
+        self.assertEqual(len(self.writes), 3)
+        self.assertFalse(self.state["outbox"])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "import.json"
+            path.write_text(json.dumps({"b30": {
+                p["day"]: dict(day=p["day"], id=p["day"], title=p["title"], scope=p["scope"],
+                               group="one", tentative=True, hold=True, etag=self.events[p["day"]]["etag"],
+                               proposal=self.messages[p["evidence"]]["time"]) for p in self.options}}))
+            with patch.object(plans, "IMPORT", path):
+                plans.import_holds(self.state)
+                plans.import_holds(self.state)
+        self.run_scan({"options": self.options})
+        self.assertEqual(len(self.writes), 3)
+        self.confirm()
+        self.assertEqual(list(self.events), ["2027-01-01"])
+        self.assertEqual(self.events["2027-01-01"]["summary"], "Meet Maxi Purewal")
+        self.assertEqual(len(self.state["outbox"]), 3)
+        self.run_scan({"options": self.options})
+        self.assertEqual(len(self.writes), 6)
+
+    def test_manual_changes_and_removals(self):
+        self.run_scan({"options": self.options})
+        self.events["2026-12-31"]["etag"] = "edited"
+        del self.events["2027-01-02"]
+        self.run_scan({"options": self.options})
+        self.confirm()
+        self.assertEqual(len(self.writes), 4)
+        self.assertIn("2026-12-31", self.events)
+        self.assertNotIn("2027-01-02", self.events)
+
+    def test_unrelated_group_and_uncertain_choice(self):
+        self.run_scan({"options": self.options})
+        self.state["plans"]["b30"]["2026-12-31"]["group"] = "another"
+        self.confirm("Maybe 1st at 7pm?")
+        self.assertEqual(len(self.events), 3)
+        self.confirm()
+        self.assertIn("2026-12-31", self.events)
+        self.assertNotIn("2027-01-02", self.events)
+
+    def test_bad_evidence_and_work_guard(self):
+        self.run_scan({"options": [self.options[0], dict(self.options[1], evidence=2)]})
+        self.run_scan({"options": [dict(p, scope="work") for p in self.options]})
+        self.run_scan({"options": [dict(p, evidence=-1) for p in self.options]})
+        self.assertFalse(self.writes)
+
+    def test_legacy_single_plan_and_removal(self):
+        self.run_scan(self.options[0])
+        self.state["plans"]["b30"] = self.state["plans"]["b30"]["2027-01-02"]
+        self.events.clear()
+        self.run_scan(self.options[0])
+        self.assertEqual(len(self.writes), 1)
