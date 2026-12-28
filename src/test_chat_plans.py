@@ -31,7 +31,7 @@ class CalendarOptions(unittest.TestCase):
             ]
         ]
         self.events = {}
-        self.client = SimpleNamespace(tools=SimpleNamespace(proxy=self.delete))
+        self.client = SimpleNamespace(tools=SimpleNamespace(proxy=self.proxy))
         self.writes = []
         for name, value in (("classify", self.classify), ("calendar_events", self.calendar),
                             ("call", self.write), ("save", lambda state: None),
@@ -71,11 +71,17 @@ class CalendarOptions(unittest.TestCase):
         self.events[day] = event
         return event
 
-    def delete(self, **args):
-        self.assertEqual(args["method"], "DELETE")
+    def proxy(self, **args):
         self.assertEqual(args["connected_account_id"], plans.PERSONAL_ACCOUNT)
         day = args["endpoint"].split("/")[-1]
         self.assertEqual(args["parameters"][0]["value"], self.events[day]["etag"])
+        if args["method"] == "PATCH":
+            self.assertEqual(set(args["body"]), {"description"})
+            self.assertEqual(args["parameters"][1]["value"], "none")
+            self.writes.append("PATCH")
+            self.events[day].update(args["body"], etag=str(len(self.writes)))
+            return SimpleNamespace(status=200)
+        self.assertEqual(args["method"], "DELETE")
         del self.events[day]
         self.writes.append("DELETE")
         return SimpleNamespace(status=204)
@@ -161,3 +167,74 @@ class CalendarOptions(unittest.TestCase):
         self.events.clear()
         self.run_scan(self.options[0])
         self.assertEqual(len(self.writes), 1)
+
+    def narrow(self):
+        self.run_scan({"options": self.options})
+        self.messages.extend([
+            {"me": False, "text": "31st afternoon?", "time": "2026-12-28T23:08:16+00:00"},
+            {"me": False, "text": "Where would you want to meet?", "time": "2026-12-28T23:08:22+00:00"},
+        ])
+        return {"preference": {"day": "2026-12-31", "date_quote": "31st", "evidence": 3}}
+
+    def test_venue_followup_and_confirmation(self):
+        preference = self.narrow()
+        before = copy.deepcopy(self.events)
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+        proposal = item["proposal"]
+        self.run_scan(None)
+        self.run_scan(preference)
+        self.run_scan({"options": [dict(self.options[1], tentative=False)]})
+        self.assertEqual(len(self.writes), 4)
+        self.assertEqual(len(self.state["outbox"]), 4)
+        self.assertEqual(item["proposal"], proposal)
+        self.assertEqual(item["preferred_at"], self.messages[3]["time"])
+        self.assertEqual(item["etag"], self.events[day]["etag"])
+        self.assertTrue(item["tentative"])
+        self.assertIn("31st afternoon?", self.events[day]["description"])
+        self.assertIn("Where would you want to meet?", self.events[day]["description"])
+        before[day].update(etag=item["etag"], description=self.events[day]["description"])
+        self.assertEqual(self.events, before)
+        self.messages.extend([
+            {"me": True, "text": "Yes, let's do 31st at 3pm!", "time": "2026-12-28T23:10:00+00:00"},
+            {"me": True, "text": "Where should we meet?", "time": "2026-12-28T23:10:01+00:00"},
+        ])
+        confirmed = dict(self.options[1], accept=5, evidence=3, tentative=False, start="15:00", end="17:00")
+        result = {"options": [confirmed], "resolution": {
+            "index": 5, "quote": self.messages[5]["text"], "release": ["2027-01-01", "2027-01-02"]}}
+        self.run_scan(result)
+        self.run_scan(result)
+        self.assertEqual(len(self.writes), 7)
+        self.assertEqual(list(self.events), [day])
+        self.assertEqual(self.events[day]["summary"], "Meet Maxi Purewal")
+        self.assertEqual(self.state["plans"]["b30"][day]["proposal"], proposal)
+
+    def test_preference_guards(self):
+        preference = self.narrow()
+        day = "2026-12-31"
+        event = self.events[day]
+        item = self.state["plans"]["b30"][day]
+        event["etag"] = "edited"
+        self.run_scan(preference)
+        event["etag"] = item["etag"]
+        item["preferred_at"] = "2026-12-28T23:08:16.000Z"
+        self.run_scan(None)
+        del item["preferred_at"]
+        self.messages[3]["text"] = "31st or 1st?"
+        self.run_scan(preference)
+        self.messages[3]["text"] = "31st won't work"
+        self.run_scan(preference)
+        self.messages[3]["text"] = "31st afternoon?"
+        self.messages.append({"me": False, "text": "Actually, cancel that"})
+        self.run_scan(preference)
+        self.assertEqual(len(self.writes), 3)
+
+    def test_preference_weekday_existing_description(self):
+        self.narrow()
+        self.messages[3]["text"] = "Friday works better for me"
+        day = "2027-01-01"
+        self.events[day]["description"] = "Existing notes"
+        self.run_scan({"preference": {"day": day, "evidence": 3, "date_quote": "Friday"}})
+        self.assertEqual(len(self.writes), 4)
+        self.assertTrue(self.events[day]["description"].startswith("Existing notes\n\n"))
+        self.assertEqual(len(self.events), 3)
