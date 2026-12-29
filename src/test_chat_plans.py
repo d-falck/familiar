@@ -178,6 +178,27 @@ class CalendarOptions(unittest.TestCase):
         return {"preference": {"day": "2026-12-31", "proposal": 1, "quote": "31st afternoon?", "evidence": 3,
                                "followups": [{"index": 4, "quote": self.messages[4]["text"]}]}}
 
+    def test_selection_followed_by_logistics(self):
+        self.narrow()
+        day = "2026-12-31"
+        original = copy.deepcopy(self.events[day])
+        result = {"options": [dict(self.options[1], tentative=False)], "resolution": {
+            "basis": "selection_with_logistics", "index": 3, "quote": self.messages[3]["text"],
+            "support": 1, "support_quote": self.messages[1]["text"],
+            "followups": [{"index": 4, "quote": self.messages[4]["text"]}],
+            "release": ["2027-01-01", "2027-01-02"]}}
+        for changes in ({"followups": []}, {"support": 2, "support_quote": self.messages[2]["text"]},
+                        {"quote": "31st"}, {"basis": "explicit"}):
+            self.run_scan(dict(result, resolution=dict(result["resolution"], **changes)))
+        self.assertEqual(len(self.events), 3)
+        self.assertTrue(self.state["plans"]["b30"][day]["tentative"])
+        self.run_scan(copy.deepcopy(result))
+        self.run_scan(copy.deepcopy(result))
+        self.assertEqual(self.events, {day: original})
+        self.assertFalse(self.state["plans"]["b30"][day]["tentative"])
+        self.assertTrue(self.state["plans"]["b30"][day]["estimated"])
+        self.assertEqual(self.writes.count("DELETE"), 2)
+
     def test_venue_followup_and_confirmation(self):
         preference = self.narrow()
         before = copy.deepcopy(self.events)
