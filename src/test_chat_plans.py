@@ -95,7 +95,7 @@ class CalendarOptions(unittest.TestCase):
         self.messages.append({"me": False, "text": text, "time": "2026-12-28T19:10:00+00:00"})
         selected = dict(self.options[2], tentative=False, start="19:00", end="21:00")
         self.run_scan({"options": [selected], "resolution": {
-            "index": len(self.messages) - 1, "support": 2, "support_quote": self.messages[2]["text"],
+            "basis": "explicit", "index": len(self.messages) - 1, "support": 2, "support_quote": self.messages[2]["text"],
             "quote": text, "release": ["2026-12-31", "2027-01-02"]}})
 
     def test_separate_options_and_replay(self):
@@ -150,7 +150,8 @@ class CalendarOptions(unittest.TestCase):
     def test_unrelated_group_and_uncertain_choice(self):
         self.run_scan({"options": self.options})
         self.state["plans"]["b30"]["2026-12-31"]["group"] = "another"
-        self.confirm("Maybe 1st at 7pm?")
+        self.messages.append({"me": False, "text": "Maybe 1st at 7pm?"})
+        self.run_scan(None)
         self.assertEqual(len(self.events), 3)
         self.confirm()
         self.assertIn("2026-12-31", self.events)
@@ -224,7 +225,7 @@ class CalendarOptions(unittest.TestCase):
         ])
         confirmed = dict(self.options[1], accept=5, evidence=3, tentative=False, start="15:00", end="17:00")
         result = {"options": [confirmed], "resolution": {
-            "support": 3, "support_quote": self.messages[3]["text"],
+            "basis": "explicit", "support": 3, "support_quote": self.messages[3]["text"],
             "followups": [{"index": 6, "quote": self.messages[6]["text"]}],
             "index": 5, "quote": self.messages[5]["text"], "release": ["2027-01-01", "2027-01-02"]}}
         self.run_scan(result)
@@ -279,16 +280,16 @@ class CalendarOptions(unittest.TestCase):
         self.assertIn(self.messages[4]["text"], event["description"])
         self.assertEqual(event["start"]["dateTime"][11:16], "15:00")
 
-    def test_fallback_and_stale_evidence(self):
+    def test_null_decision_and_stale_evidence(self):
         result = self.narrow()
         self.messages.pop()
         self.run_scan(None)
-        self.assertEqual(len(self.writes), 4)
+        self.assertEqual(len(self.writes), 3)
         self.messages.append({"me": False, "text": "Actually, I can't make that",
                               "time": "2026-12-28T23:10:00+00:00"})
-        result["preference"]["followups"][0]["quote"] = self.messages[-1]["text"]
         self.run_scan(result)
-        self.assertEqual(len(self.writes), 4)
+        self.run_scan(None)
+        self.assertEqual(len(self.writes), 3)
 
     def test_estimate_venue_and_agreed_time(self):
         self.run_scan({"options": self.options})
@@ -296,7 +297,7 @@ class CalendarOptions(unittest.TestCase):
                               "time": "2026-12-28T23:10:00+00:00"})
         day = "2027-01-01"
         selected = dict(self.options[2], title="Catch up with Maxi", tentative=False, place="Station")
-        resolution = {"index": 3, "quote": self.messages[3]["text"], "support": 2,
+        resolution = {"basis": "explicit", "index": 3, "quote": self.messages[3]["text"], "support": 2,
                       "support_quote": self.messages[2]["text"], "release": []}
         self.run_scan({"options": [selected], "resolution": resolution})
         event = self.events[day]
@@ -316,3 +317,111 @@ class CalendarOptions(unittest.TestCase):
                         {"evidence": 1}, {"day": "2027-01-01"}):
             self.run_scan({"preference": dict(result["preference"], **changes)})
         self.assertEqual(len(self.writes), 3)
+
+
+class CalendarInputs(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "state.json"
+        self.now = datetime.now(plans.LONDON)
+        self.stamp = self.now.isoformat()
+        self.state = {"Beeper": self.stamp, "Gmail": self.stamp, "plans": {}, "seen": {}, "outbox": []}
+        self.chats = []
+        self.history = {}
+        self.mail = []
+        self.calls = []
+        self.client = SimpleNamespace(tools=SimpleNamespace(execute=self.execute))
+        for name, value in (("STATE", self.path), ("IMPORT", self.path.with_suffix(".missing")),
+                            ("Composio", lambda: self.client), ("read_chat", self.read),
+                            ("classify", self.classify)):
+            mock = patch.object(plans, name, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def add_chat(self, number, text):
+        item = {"id": str(number), "timestamp": self.stamp, "text": text}
+        self.history[str(number)] = [item, {"id": "older", "isSender": True,
+            "timestamp": self.stamp, "text": "Shall we do 31st?"}]
+        self.chats.append({"localChatID": str(number), "network": "Messenger", "preview": item})
+
+    def read(self, path):
+        if path == "/chats":
+            return self.chats
+        return self.history[path.split("/")[2]]
+
+    def execute(self, tool, **kwargs):
+        self.assertEqual(kwargs["connected_account_id"], plans.GMAIL_ACCOUNT)
+        args = kwargs["arguments"]
+        if tool == "GMAIL_FETCH_EMAILS":
+            if args.get("page_token"):
+                data = {"messages": self.mail}
+            else:
+                data = {"messages": self.mail[:1], "nextPageToken": "another"}
+        else:
+            self.assertEqual(tool, "GMAIL_FETCH_MESSAGE_BY_THREAD_ID")
+            self.assertEqual(args["thread_id"], "thread")
+            data = {"messages": self.mail}
+        return {"successful": True, "data": data}
+
+    def classify(self, messages, now, pending):
+        self.calls.append((messages, pending))
+        return None
+
+    def test_short_replies_once_with_context_and_privacy(self):
+        self.add_chat(1, "That suits me")
+        self.add_chat(2, "Aha")
+        self.history["2"].pop()
+        for number, boundary in enumerate(({"title": "Iris Threads"}, {"isReadOnly": True},
+                                           {"network": "Beeper"}), 3):
+            self.add_chat(number, "Private")
+            self.chats[-1].update(boundary)
+        self.mail = [dict(threadId="thread", messageId=mid, messageText=text, labelIds=labels)
+                     for mid, text, labels in [("a", "31st?", ["SENT"]), ("b", "Fine", []),
+                                               ("c", "Private", ["DRAFT"])]]
+        self.state["plans"]["b1"] = {"2099-01-01": {"day": "2099-01-01", "hold": True}}
+        plans.scan(self.state)
+        plans.scan(json.loads(self.path.read_text()))
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual([m["text"] for m in self.calls[0][0]], ["Shall we do 31st?", "That suits me"])
+        self.assertEqual(self.calls[0][1][0]["day"], "2099-01-01")
+        self.assertEqual([m["text"].strip() for m in self.calls[2][0]], ["31st?", "Fine"])
+        self.assertEqual(self.state["seen"]["gthread"], "b")
+        new = {"id": "next", "timestamp": self.stamp, "text": "Perfectly fine"}
+        self.history["1"].insert(0, new)
+        self.chats[0]["preview"] = new
+        plans.scan(self.state)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_stale_read_and_failure_do_not_block_later_items(self):
+        self.add_chat(1, "One")
+        self.add_chat(2, "Two")
+        self.add_chat(3, "Three")
+        fresh = self.history["1"].pop(0)
+        def classify(messages, now, pending):
+            if messages[-1]["text"] == "Two":
+                raise TimeoutError
+            return self.classify(messages, now, pending)
+
+        with patch.object(plans, "classify", classify):
+            plans.scan(self.state)
+        self.assertEqual(set(self.state["queue"]), {"b1", "b2"})
+        self.assertEqual(len(self.calls), 1)
+        self.chats.clear()
+        self.history["1"].insert(0, fresh)
+        state = json.loads(self.path.read_text())
+        plans.scan(state)
+        self.assertFalse(state["queue"])
+        self.assertEqual(len(self.calls), 3)
+
+    def test_calendar_failure_reuses_only_the_same_decision(self):
+        self.add_chat(1, "Fine")
+        with patch.object(plans, "classify", return_value={"options": []}) as model:
+            with patch.object(plans, "validate", side_effect=RuntimeError):
+                model.return_value = {"options": [{}]}
+                plans.scan(self.state)
+            state = json.loads(self.path.read_text())
+            plans.scan(state)
+            self.assertEqual(model.call_count, 1)
+            self.assertFalse(state["queue"])
+            self.assertFalse(state["decisions"])
