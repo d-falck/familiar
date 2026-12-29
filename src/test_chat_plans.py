@@ -13,6 +13,7 @@ import chat_plans as plans
 class CalendarOptions(unittest.TestCase):
     def setUp(self):
         self.state = {"plans": {}, "outbox": []}
+        self.real_save = plans.save
         self.now = datetime.fromisoformat("2026-12-28T19:00:00+00:00")
         self.messages = [
             {"me": False, "text": "Are we meeting up?", "time": "2026-12-28T14:06:33+00:00"},
@@ -41,6 +42,7 @@ class CalendarOptions(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def classify(self, messages, now, pending):
+        self.pending = pending
         return copy.deepcopy(self.result)
 
     def calendar(self, client, day, use_work):
@@ -189,7 +191,7 @@ class CalendarOptions(unittest.TestCase):
             "followups": [{"index": 4, "quote": self.messages[4]["text"]}],
             "release": ["2027-01-01", "2027-01-02"]}}
         for changes in ({"followups": []}, {"support": 2, "support_quote": self.messages[2]["text"]},
-                        {"quote": "31st"}, {"basis": "explicit"}):
+                        {"quote": "31st"}, {"support_quote": "invented"}):
             self.run_scan(dict(result, resolution=dict(result["resolution"], **changes)))
         self.assertEqual(len(self.events), 3)
         self.assertTrue(self.state["plans"]["b30"][day]["tentative"])
@@ -303,7 +305,7 @@ class CalendarOptions(unittest.TestCase):
         event = self.events[day]
         self.assertEqual(event["location"], "Station")
         self.assertEqual(event["start"]["dateTime"][11:16], "18:00")
-        self.assertEqual(event["summary"], "Meet Maxi Purewal?")
+        self.assertEqual(event["summary"], "Catch up with Maxi?")
         self.assertFalse(self.state["plans"]["b30"][day]["tentative"])
         self.run_scan(dict(selected, start="19:00", end="21:00"))
         self.assertEqual(event["start"]["dateTime"][11:16], "19:00")
@@ -317,6 +319,94 @@ class CalendarOptions(unittest.TestCase):
                         {"evidence": 1}, {"day": "2027-01-01"}):
             self.run_scan({"preference": dict(result["preference"], **changes)})
         self.assertEqual(len(self.writes), 3)
+
+
+    def test_single_additional_option_joins_only_the_identified_group(self):
+        self.run_scan({"options": self.options[:2]})
+        group = self.state["plans"]["b30"]["2026-12-31"]["group"]
+        self.run_scan({"options": [self.options[2]], "group": "not-tracked"})
+        self.assertEqual(len(self.events), 2)
+        self.run_scan({"options": [self.options[2]], "group": group})
+        self.assertEqual(self.state["plans"]["b30"]["2027-01-01"]["group"], group)
+        self.confirm()
+        self.assertEqual(list(self.events), ["2027-01-01"])
+
+    def test_direct_edit_during_review_reloads_saved_revision(self):
+        self.narrow()
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"):
+            with patch.object(plans, "save", self.real_save):
+                plans.save(self.state)
+                def during_review(*args):
+                    plans.edit_tracked(self.client, "b30", day, item["id"], item["etag"], duration_minutes=240)
+                    return None
+
+                with patch.object(plans, "classify", during_review), plans.locked_state() as (state, lock):
+                    with self.assertRaisesRegex(RuntimeError, "changed during review"):
+                        plans.record(self.client, state, "b30", "new", self.messages, "Messenger", self.now, lock)
+                    self.assertEqual(state["plans"]["b30"][day]["duration_minutes"], 240)
+                    self.assertEqual(state["plans"]["b30"][day]["etag"], self.events[day]["etag"])
+
+    def test_direct_edit_then_logistics_without_original_date(self):
+        self.narrow()
+        day = "2026-12-31"
+        event = self.events[day]
+        item = self.state["plans"]["b30"][day]
+        item.update(tentative=False, estimated=True)
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"):
+            with patch.object(plans, "save", self.real_save):
+                plans.save(self.state)
+                saved = plans.edit_tracked(self.client, "b30", day, item["id"], item["etag"],
+                                           start="14:00", duration_minutes=240, title="Meet Maxi")
+                self.assertEqual(saved["etag"], event["etag"])
+                self.assertEqual(saved["start"], "14:00")
+                with self.assertRaises(ValueError):
+                    plans.edit_tracked(self.client, "b30", day, item["id"], item["etag"], remove=True)
+                self.state = json.loads(plans.STATE.read_text())
+                self.assertEqual(self.state["plans"]["b30"][day], saved)
+        self.messages = [
+            {"me": True, "text": "Shall we aim for 3 at Hyde Park Corner?", "time": "2026-12-29T16:17:00Z"},
+            {"me": False, "text": "Great idea", "time": "2026-12-29T16:23:00Z"}]
+        self.now = datetime.fromisoformat("2026-12-29T16:30:00Z")
+        details = dict(id=item["id"], start="15:00", place="Hyde Park Corner",
+                       evidence=[dict(index=0, quote="aim for 3"), dict(index=1, quote="Great idea")])
+        for invalid in (dict(details, id="unrelated"), dict(details, evidence=[dict(index=1, quote="invented")])):
+            self.run_scan({"logistics": invalid})
+        self.assertEqual(len(self.writes), 4)
+        self.run_scan({"logistics": details})
+        self.run_scan({"logistics": details})
+        self.assertEqual(len(self.writes), 5)
+        self.assertEqual(event["start"]["dateTime"][11:16], "15:00")
+        self.assertEqual(event["end"]["dateTime"][11:16], "19:00")
+        self.assertEqual(event["location"], "Hyde Park Corner")
+        self.assertEqual(event["summary"], "Meet Maxi")
+        self.assertEqual(len(self.events), 3)
+        item = self.state["plans"]["b30"][day]
+        self.assertEqual(item["etag"], event["etag"])
+        self.assertFalse(item["estimated"])
+        self.assertFalse(item["hold"])
+        self.messages.append({"me": False, "text": "4 instead?", "time": "2026-12-29T16:25:00Z"})
+        event["etag"] = "independent"
+        self.run_scan({"logistics": dict(details, start="16:00", evidence=[dict(index=2, quote="4 instead?")])})
+        self.assertEqual(len(self.writes), 5)
+        self.assertFalse(next(p for p in self.pending if p["day"] == day)["editable"])
+
+    def test_direct_etag_race(self):
+        self.narrow()
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"):
+            plans.STATE.write_text(json.dumps(self.state))
+            self.client.tools.proxy = lambda **kwargs: SimpleNamespace(status=412)
+            with self.assertRaises(ValueError):
+                plans.edit_tracked(self.client, "b30", day, item["id"], item["etag"], duration_minutes=240)
+            self.assertEqual(json.loads(plans.STATE.read_text()), self.state)
+
+    def test_out_of_office_is_metadata(self):
+        event = dict(summary="Away", start={"dateTime": "2026-12-31T12:00:00Z"}, eventType="outOfOffice")
+        self.assertFalse(plans.blocks_time(event))
+        self.assertTrue(plans.blocks_time(dict(event, eventType="default", summary="Out of office")))
 
 
 class CalendarInputs(unittest.TestCase):
@@ -371,8 +461,9 @@ class CalendarInputs(unittest.TestCase):
     def test_short_replies_once_with_context_and_privacy(self):
         self.add_chat(1, "That suits me")
         self.add_chat(2, "Aha")
+        self.chats[-1]["title"] = "Iris from work"
         self.history["2"].pop()
-        for number, boundary in enumerate(({"title": "Iris Threads"}, {"isReadOnly": True},
+        for number, boundary in enumerate(({"id": next(iter(plans.IRIS_ROOMS)), "title": "Renamed"}, {"isReadOnly": True},
                                            {"network": "Beeper"}), 3):
             self.add_chat(number, "Private")
             self.chats[-1].update(boundary)
