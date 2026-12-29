@@ -76,7 +76,7 @@ class CalendarOptions(unittest.TestCase):
         day = args["endpoint"].split("/")[-1]
         self.assertEqual(args["parameters"][0]["value"], self.events[day]["etag"])
         if args["method"] == "PATCH":
-            self.assertEqual(set(args["body"]), {"description"})
+            self.assertNotIn("attendees", args["body"])
             self.assertEqual(args["parameters"][1]["value"], "none")
             self.writes.append("PATCH")
             self.events[day].update(args["body"], etag=str(len(self.writes)))
@@ -95,6 +95,7 @@ class CalendarOptions(unittest.TestCase):
         self.messages.append({"me": False, "text": text, "time": "2026-12-28T19:10:00+00:00"})
         selected = dict(self.options[2], tentative=False, start="19:00", end="21:00")
         self.run_scan({"options": [selected], "resolution": {
+            "index": len(self.messages) - 1, "support": 2, "support_quote": self.messages[2]["text"],
             "quote": text, "release": ["2026-12-31", "2027-01-02"]}})
 
     def test_separate_options_and_replay(self):
@@ -174,7 +175,8 @@ class CalendarOptions(unittest.TestCase):
             {"me": False, "text": "31st afternoon?", "time": "2026-12-28T23:08:16+00:00"},
             {"me": False, "text": "Where would you want to meet?", "time": "2026-12-28T23:08:22+00:00"},
         ])
-        return {"preference": {"day": "2026-12-31", "date_quote": "31st", "evidence": 3}}
+        return {"preference": {"day": "2026-12-31", "proposal": 1, "quote": "31st afternoon?", "evidence": 3,
+                               "followups": [{"index": 4, "quote": self.messages[4]["text"]}]}}
 
     def test_venue_followup_and_confirmation(self):
         preference = self.narrow()
@@ -182,7 +184,7 @@ class CalendarOptions(unittest.TestCase):
         day = "2026-12-31"
         item = self.state["plans"]["b30"][day]
         proposal = item["proposal"]
-        self.run_scan(None)
+        self.run_scan(preference)
         self.run_scan(preference)
         self.run_scan({"options": [dict(self.options[1], tentative=False)]})
         self.assertEqual(len(self.writes), 4)
@@ -201,6 +203,8 @@ class CalendarOptions(unittest.TestCase):
         ])
         confirmed = dict(self.options[1], accept=5, evidence=3, tentative=False, start="15:00", end="17:00")
         result = {"options": [confirmed], "resolution": {
+            "support": 3, "support_quote": self.messages[3]["text"],
+            "followups": [{"index": 6, "quote": self.messages[6]["text"]}],
             "index": 5, "quote": self.messages[5]["text"], "release": ["2027-01-01", "2027-01-02"]}}
         self.run_scan(result)
         self.run_scan(result)
@@ -234,7 +238,60 @@ class CalendarOptions(unittest.TestCase):
         self.messages[3]["text"] = "Friday works better for me"
         day = "2027-01-01"
         self.events[day]["description"] = "Existing notes"
-        self.run_scan({"preference": {"day": day, "evidence": 3, "date_quote": "Friday"}})
+        self.run_scan({"preference": {"day": day, "proposal": 2, "evidence": 3, "quote": "Friday",
+                                      "followups": [{"index": 4, "quote": self.messages[4]["text"]}]}})
         self.assertEqual(len(self.writes), 4)
         self.assertTrue(self.events[day]["description"].startswith("Existing notes\n\n"))
         self.assertEqual(len(self.events), 3)
+
+    def test_indirect_choice_and_logistics(self):
+        result = self.narrow()
+        self.messages[3]["text"] = "The earlier afternoon is easier for me"
+        self.messages[4]["text"] = "I can come your way. Which station is closest?"
+        choice = result["preference"]
+        choice.update(quote=self.messages[3]["text"],
+                      followups=[{"index": 4, "quote": self.messages[4]["text"]}])
+        self.run_scan(result)
+        self.assertEqual(len(self.writes), 4)
+        self.assertEqual(len(self.events), 3)
+        event = self.events[choice["day"]]
+        self.assertIn(self.messages[4]["text"], event["description"])
+        self.assertEqual(event["start"]["dateTime"][11:16], "15:00")
+
+    def test_fallback_and_stale_evidence(self):
+        result = self.narrow()
+        self.messages.pop()
+        self.run_scan(None)
+        self.assertEqual(len(self.writes), 4)
+        self.messages.append({"me": False, "text": "Actually, I can't make that",
+                              "time": "2026-12-28T23:10:00+00:00"})
+        result["preference"]["followups"][0]["quote"] = self.messages[-1]["text"]
+        self.run_scan(result)
+        self.assertEqual(len(self.writes), 4)
+
+    def test_estimate_venue_and_agreed_time(self):
+        self.run_scan({"options": self.options})
+        self.messages.append({"me": False, "text": "Let's pencil in the first at the station",
+                              "time": "2026-12-28T23:10:00+00:00"})
+        day = "2027-01-01"
+        selected = dict(self.options[2], title="Catch up with Maxi", tentative=False, place="Station")
+        resolution = {"index": 3, "quote": self.messages[3]["text"], "support": 2,
+                      "support_quote": self.messages[2]["text"], "release": []}
+        self.run_scan({"options": [selected], "resolution": resolution})
+        event = self.events[day]
+        self.assertEqual(event["location"], "Station")
+        self.assertEqual(event["start"]["dateTime"][11:16], "18:00")
+        self.assertEqual(event["summary"], "Meet Maxi Purewal?")
+        self.assertFalse(self.state["plans"]["b30"][day]["tentative"])
+        self.run_scan(dict(selected, start="19:00", end="21:00"))
+        self.assertEqual(event["start"]["dateTime"][11:16], "19:00")
+        self.run_scan(dict(selected, start="20:00", place="Elsewhere"))
+        self.assertEqual(event["start"]["dateTime"][11:16], "19:00")
+        self.assertEqual(event["location"], "Station")
+
+    def test_missing_or_fabricated_evidence(self):
+        result = self.narrow()
+        for changes in ({"proposal": 2}, {"quote": "invented"}, {"followups": []},
+                        {"evidence": 1}, {"day": "2027-01-01"}):
+            self.run_scan({"preference": dict(result["preference"], **changes)})
+        self.assertEqual(len(self.writes), 3)

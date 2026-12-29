@@ -57,11 +57,13 @@ For missing start times choose window from evening, dinner_out, after_dinner, af
 accept is the index of Damon’s acceptance or specific proposal. evidence indexes a message containing the date.
 Use sole=true only for a confirmed booking sent directly to Damon. Never invent an agreed time or location.
 An agreed day without a time is fine. If only a start was agreed leave end empty.
-For a contact narrowing a tracked tentative proposal, return only
-{"preference":{"day":"YYYY-MM-DD","evidence":3,"date_quote":"31st"}}
-where evidence indexes the contact's new selection or question and date_quote is the exact date expression in it. Match a single existing day in the same meeting, after Damon's proposal. This includes "31st afternoon?" followed by a separate "Where would you want to meet?". Read both messages. Never output new options for this case. Ignore unrelated dates, rejected options and lists of possibilities. Keep tentative until both agree. A question about the venue alone does not settle a date.
-If the date is explicitly agreed and the next message only asks about the venue, return the confirmed option and resolution. Include "index" in resolution for the message explicitly settling the date, and quote that message, not the venue question. Use the original proposal as evidence when needed and the actual Damon acceptance as accept. Do not treat a tentative suggestion as acceptance.
-Previously tracked options are context only. Reuse their exact title for the same meeting. When a single option is explicitly settled, return ONLY the selected option with tentative=false. Only when the latest substantive message clearly settles the choice for that same meeting, add a top-level resolution object {"quote":"exact words settling the choice in the settling message","index":3,"release":["YYYY-MM-DD"]}. List only previously tracked alternatives ruled out by that choice. Never infer resolution from a preference, a new proposal, a reminder or a different meeting. For all other cases omit resolution.
+For a tracked meeting, interpret the latest exchange against the original proposals. Distinguish a leading choice from a settled one. A contact picking up one option and moving on to logistics is strong evidence of a preference, even when phrased as a question or implied by context. Consider who said what, the order, and whether any later message reverses it. Ignore unrelated topics, rejections and lists of possibilities. Never infer agreement from a preference alone.
+For a leading choice without clear agreement, return only
+{"preference":{"day":"YYYY-MM-DD","proposal":1,"evidence":3,"quote":"exact words showing the preference","followups":[{"index":4,"quote":"exact words of the follow-up"}]}}
+proposal indexes Damon's original message matching the tracked proposal timestamp. evidence indexes the contact's response. Quote the actual evidence, even when the response refers indirectly to the option. Include every subsequent message in followups, in order, only when they continue the same arrangement without contradicting the choice. Use [] when there are none. A new logistical detail for a previously preferred date may itself be evidence. Keep the original date and estimated time. Do not output new options for this case.
+For a settled tracked date return just the selected option with tentative=false. Use the original date evidence if necessary. Provide a top-level resolution with the actual message settling the choice, the other side's supporting message, and any subsequent logistical follow-ups as above.
+{"resolution":{"index":3,"quote":"exact words settling the choice","support":1,"support_quote":"exact words from the other side","followups":[],"release":["YYYY-MM-DD"]}}
+The settling message must explicitly accept the specific choice. The other side must have offered or accepted it. Use accept for Damon's message. List only tracked alternatives for the same meeting that this agreement rules out. Never release alternatives based on a preference, suggestion, reminder, or different meeting. Use an empty list if there are none. Preserve known agreed times and venues. If only the date is settled, use an empty start unless an exact start was agreed. Tracked titles identify the meeting, but natural variations are fine. Do not confuse a different event on the same day with this one.
 """
 
 
@@ -329,62 +331,66 @@ def validate(plan, messages, source, now, multiple):
 
 
 UNCERTAIN = re.compile(r"\?|\b(?:maybe|might|could|probably|perhaps|if|hopefully|tentative|prefer|not|cannot|can.t)\b", re.I)
-VENUE_QUESTION = re.compile(
-    r"(?:where (?:shall|should|can|do|would|will|are|to)\b[^?]*|"
-    r"(?:any |a )?(?:venue|location|place)(?: in mind)?|which (?:venue|place))\s*\?", re.I)
 
 
-def exchange_end(messages):
-    """A separate venue question can follow a date choice without changing it."""
-    index = len(messages) - 1
-    while index > 0 and VENUE_QUESTION.fullmatch(messages[index]["text"].strip()):
-        index -= 1
-    return index
+def quoted(messages, index, quote):
+    return (type(index) is int and 0 <= index < len(messages)
+            and isinstance(quote, str) and bool(quote.strip())
+            and quote in messages[index]["text"])
+
+
+def followups(messages, index, decision):
+    """Require the model to account for the entire tail, including reversals."""
+    tail = messages[index + 1:]
+    links = decision.get("followups", [])
+    if not isinstance(links, list) or len(links) != len(tail):
+        return False
+    for offset, link in enumerate(links, index + 1):
+        if not isinstance(link, dict) or link.get("index") != offset:
+            return False
+        if not quoted(messages, offset, link.get("quote")):
+            return False
+        if re.search(r"\b(?:cancel|cancelled|cannot|can.t|won.t|instead|unavailable)\b",
+                     messages[offset]["text"], re.I):
+            return False
+    return True
+
+
+def fallback_preference(messages, pending):
+    """Only recover an unambiguous, standalone date question on a null result."""
+    message = messages[-1]
+    match = re.fullmatch(r"(?:the )?(\d{1,2}(?:st|nd|rd|th))(?: (?:morning|afternoon|evening))?\?",
+                         message["text"].strip(), re.I)
+    if not match or not message.get("time"):
+        return
+    sent = datetime.fromisoformat(message["time"]).astimezone(LONDON).date()
+    options = [item for item in pending if int(match[1][:-2]) == date.fromisoformat(item["day"]).day
+               and sent <= date.fromisoformat(item["day"]) <= sent + timedelta(days=31)]
+    if len(options) == 1:
+        return {"day": options[0]["day"], "evidence": len(messages) - 1, "quote": match[1],
+                "proposal": next((i for i, m in enumerate(messages)
+                                  if m["me"] and m.get("time") == options[0]["proposal"]), None)}
 
 
 def update_preference(client, state, key, messages, pending, preference, now):
-    index = exchange_end(messages)
+    if not isinstance(preference, dict):
+        return
+    index = preference.get("evidence")
+    quote = preference.get("quote")
+    if not quoted(messages, index, quote) or not followups(messages, index, preference):
+        return
     message = messages[index]
     if message["me"] or not message.get("time"):
         return
     text = message["text"].strip()
-    if preference is None:
-        # Recover a short date question even when the classifier misses it.
-        choice = re.fullmatch(r"(?:the )?(\d{1,2}(?:st|nd|rd|th))(?: (?:morning|afternoon|evening))?\?", text, re.I)
-        if not choice:
-            return
-        quote = choice[1]
-    elif isinstance(preference, dict) and type(preference.get("evidence")) is int and preference["evidence"] == index:
-        quote = preference.get("date_quote")
-        if not isinstance(quote, str) or not quote.strip():
-            return
-    else:
-        return
-    if not re.search(r"(?<!\w)" + re.escape(quote) + r"(?!\w)", text, re.I):
-        return
-    if re.search(r"\b(?:no|not|never|can't|cannot|won't|instead of|or|unavailable|busy|cancel)\b", text, re.I):
+    if re.search(r"\b(?:never|can't|cannot|won't|instead of|unavailable|cancel)\b", text, re.I):
         return
     sent = datetime.fromisoformat(message["time"]).astimezone(LONDON)
-    ordinal = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?", quote, re.I)
-    matches = []
-    for option in pending:
-        day = date.fromisoformat(option["day"])
-        if ordinal:
-            if day.day != int(ordinal[1]) or not sent.date() <= day <= sent.date() + timedelta(days=31):
-                continue
-        elif quote.lower() in ("today", "tomorrow", "tmrw", "tonight"):
-            offset = int(quote.lower() in ("tomorrow", "tmrw"))
-            if day != sent.date() + timedelta(days=offset):
-                continue
-        elif quote.lower() not in (day.strftime("%A").lower(), day.strftime("%a").lower(),
-                                   day.isoformat(), day.strftime("%d %B").lstrip("0").lower(),
-                                   day.strftime("%d %b").lstrip("0").lower()):
-            continue
-        matches.append(option)
-    if len(matches) != 1:
+    day = preference.get("day")
+    if not isinstance(day, str) or not any(option["day"] == day for option in pending):
         return
-    day = matches[0]["day"]
-    if preference is not None and preference.get("day") != day:
+    ordinal = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)", quote, re.I)
+    if ordinal and int(ordinal[1]) != date.fromisoformat(day).day:
         return
     item = tracked(state, key)[day]
     if item.get("scope") not in ("personal", "work") or not item.get("tentative"):
@@ -395,7 +401,10 @@ def update_preference(client, state, key, messages, pending, preference, now):
         return
     if item.get("preferred_at") and sent <= datetime.fromisoformat(item["preferred_at"]):
         return
-    if not any(m["me"] and m.get("time") == item["proposal"] for m in messages[:index]):
+    proposal = preference.get("proposal")
+    if type(proposal) is not int or not 0 <= proposal < index:
+        return
+    if not messages[proposal]["me"] or messages[proposal].get("time") != item["proposal"]:
         return
     work = item["scope"] == "work"
     if work and not work_connected(client):
@@ -412,46 +421,33 @@ def update_preference(client, state, key, messages, pending, preference, now):
     if "dateTime" in event["start"] and datetime.fromisoformat(event["start"]["dateTime"]) <= now:
         return
     note = "Proposed date, awaiting agreement. " + text[:240]
-    if index < len(messages) - 1:
-        note += " " + messages[-1]["text"].strip()[:160]
+    for followup in messages[index + 1:]:
+        note += " " + followup["text"].strip()[:160]
     description = event.get("description") or ""
     if note in description:
         return
     description = description + "\n\n" + note if description else note
-    response = client.tools.proxy(
-        endpoint=event_url(target, item["id"]), method="PATCH",
-        connected_account_id=WORK_ACCOUNT if work else PERSONAL_ACCOUNT,
-        body={"description": description},
-        parameters=[{"name": "If-Match", "type": "header", "value": item["etag"]},
-                    {"name": "sendUpdates", "type": "query", "value": "none"}])
-    if response.status == 412:
+    saved = patch_hold(client, target, event, {"description": description}, date_value, work)
+    if not saved:
         return
-    if response.status != 200:
-        raise RuntimeError("Calendar description update failed")
-    saved = next(e for cal, e in calendar_events(client, date_value, work)
-                 if cal == target and e["id"] == item["id"])
-    if (saved.get("description") != description or not saved.get("etag") or
-            not unchanged_hold(saved, dict(item, etag=saved["etag"]), key) or
-            any(saved.get(k) != event.get(k) for k in ("start", "end", "summary", "attendees", "location"))):
-        raise ValueError("Calendar description update not verified")
     item.update(etag=saved["etag"], preferred_at=message["time"])
     destination = "Inherent" if work else "Private"
     state["outbox"].append(f"Updated {event['summary']} on {destination} for {date_value:%a %d %b}. "
-                           "The date is still tentative." + (" Venue to agree." if index < len(messages) - 1 else ""))
+                           "This is the leading option. The hold is still tentative.")
     save(state)
 
 
 def record(client, state, key, stamp, messages, source, now):
     records = tracked(state, key)
-    pending = [{k: item.get(k) for k in ("day", "title", "scope", "proposal")}
+    pending = [{k: item.get(k) for k in ("day", "title", "scope", "proposal", "start", "tentative", "preferred_at", "group", "place", "estimated")}
                for item in records.values() if item.get("hold") and not item.get("released") and item["day"] >= str(now.date())]
     result = classify(messages, now, pending)
-    if pending and source != "Gmail":
+    if pending:
         if isinstance(result, dict) and "preference" in result:
             update_preference(client, state, key, messages, pending, result["preference"], now)
             return
         if result is None:
-            update_preference(client, state, key, messages, pending, None, now)
+            update_preference(client, state, key, messages, pending, fallback_preference(messages, pending), now)
             return
     if not isinstance(result, dict):
         return
@@ -464,13 +460,18 @@ def record(client, state, key, stamp, messages, source, now):
     except (KeyError, ValueError, TypeError, AttributeError):
         return
     first = options[0]
-    if pending and source != "Gmail" and len(options) == 1 and first["day"] in records:
-        latest = messages[exchange_end(messages)]
-        if not latest["me"] and UNCERTAIN.search(latest["text"]):
-            update_preference(client, state, key, messages, pending, None, now)
+    agreed = False
+    if len(options) == 1 and first["day"] in records:
+        previous = records[first["day"]]
+        if previous.get("scope") != first["scope"]:
             return
-        if not first["tentative"] and UNCERTAIN.search(messages[first["accept"]]["text"]):
+        agreed = not first["tentative"] and agreement(first, messages, result.get("resolution"), previous)
+        if previous.get("tentative") and not first["tentative"] and not agreed:
             return
+        if not agreed and previous.get("proposal") != messages[first["evidence"]].get("time"):
+            return
+        if previous.get("title"):
+            first["title"] = previous["title"]
     days = {p["day"] for p in options}
     quotes = {(p["evidence"], p["date_quote"].strip().casefold()) for p in options}
     if len(days) != len(options) or len(quotes) != len(options):
@@ -491,7 +492,7 @@ def record(client, state, key, stamp, messages, source, now):
     group = next(iter(groups), digest(key + stamp))
     for plan in options:
         applied = apply_option(client, state, key, plan, messages, now, use_work, group)
-    if len(options) == 1 and applied and not first["tentative"]:
+    if len(options) == 1 and applied and not first["tentative"] and agreed:
         release_alternatives(client, state, key, first, messages, result.get("resolution"), now, use_work)
 
 
@@ -503,6 +504,7 @@ def apply_option(client, state, key, plan, messages, now, use_work, group):
     place = plan["place"][:160]
     target = WORK if scope == "work" else PRIVATE
     events = list(calendar_events(client, day, use_work))
+    previous = tracked(state, key).get(str(day))
     estimated = not plan["start"]
     start, end = (estimate_window(day, plan, events) if estimated else (plan["start"], plan["end"]))
     hold = tentative or estimated
@@ -520,7 +522,6 @@ def apply_option(client, state, key, plan, messages, now, use_work, group):
         times = {"start_date": str(day), "end_date": str(day + timedelta(days=1))}
         detail = "time to confirm"
     marker = digest(key + str(day))
-    previous = tracked(state, key).get(str(day))
     match = None
     clashes = []
     for cal, event in events:
@@ -545,31 +546,52 @@ def apply_option(client, state, key, plan, messages, now, use_work, group):
         cal, event = match
         if cal != target or event.get("attendees") or event.get("extendedProperties", {}).get("private", {}).get("iris_plan") != marker:
             return
-        if previous and (previous.get("released") or
-                         (previous.get("etag") and previous["etag"] != event.get("etag")) or
-                         (previous.get("title") and previous["title"] != plan["title"])):
+        if not previous or previous.get("released") or not previous.get("etag"):
             return
-        if not event["summary"].endswith("?"):
-            return not tentative and event["summary"] == title
-        if not start or ("dateTime" in event["start"] and estimated):
-            if tentative or event["summary"] != plan["title"] + "?":
-                return
-            if previous and previous.get("tentative"):
-                previous["tentative"] = False
-                save(state)
-            return True
-        if "dateTime" in event["start"] and previous and previous.get("start"):
+        if not unchanged_hold(event, previous, key):
+            return
+        if tentative and not previous.get("tentative"):
+            return
+        if tentative and previous.get("proposal") != messages[plan["evidence"]].get("time"):
+            return
+        existing_place = event.get("location", "")
+        if existing_place and place and existing_place != place:
+            return
+        place = existing_place or place
+        if "dateTime" in event["start"]:
             existing = datetime.fromisoformat(event["start"]["dateTime"]).astimezone(LONDON)
-            if existing.strftime("%H:%M") != previous["start"]:
+            existing_end = datetime.fromisoformat(event["end"]["dateTime"]).astimezone(LONDON)
+            if existing <= now or existing.date() != day or previous.get("start") and existing.strftime("%H:%M") != previous["start"]:
                 return
-        place = place or event.get("location", "")
-        if ("dateTime" in event["start"] and datetime.fromisoformat(event["start"]["dateTime"]) == begin
-                and datetime.fromisoformat(event["end"]["dateTime"]) == finish
-                and title == event["summary"] and place == event.get("location", "")):
+            if estimated:
+                begin, finish = existing, existing_end
+                start = existing.strftime("%H:%M")
+                estimated = previous.get("estimated", True)
+                detail = begin.strftime("%H:%M") + finish.strftime("–%H:%M")
+            elif not previous.get("estimated", previous.get("tentative")):
+                if begin != existing or (end and finish != existing_end):
+                    return
+                finish = existing_end
+            elif begin == existing and not end:
+                finish = existing_end
+        hold = tentative or estimated
+        title = plan["title"] + ("?" if hold else "")
+        changes = {}
+        if title != event["summary"]:
+            changes["summary"] = title
+        if place != existing_place:
+            changes["location"] = place
+        if start and ("dateTime" not in event["start"] or begin != existing or finish != existing_end):
+            changes.update(start={"dateTime": begin.isoformat()}, end={"dateTime": finish.isoformat()},
+                           transparency="opaque")
+        if not changes:
+            if previous["tentative"] != tentative or previous.get("estimated") != estimated:
+                previous.update(tentative=tentative, estimated=estimated)
+                save(state)
             return not tentative
-        result = call(client, "GOOGLECALENDAR_PATCH_EVENT", calendar_id=cal, event_id=event["id"],
-                      start_time=times["start_datetime"], end_time=times["end_datetime"],
-                      summary=title, location=place, transparency="opaque", send_updates="none")
+        saved = patch_hold(client, target, event, changes, day, use_work)
+        if not saved:
+            return
         action = "Updated"
     else:
         result = call(client, "GOOGLECALENDAR_CREATE_EVENT", calendar_id=target, summary=title,
@@ -578,10 +600,7 @@ def apply_option(client, state, key, plan, messages, now, use_work, group):
                       transparency="opaque" if start else "transparent",
                       extended_properties={"private": {"iris_plan": marker}})
         action = "Added"
-    saved = result.get("response_data", result)
-    if match and "start" not in saved:
-        saved = next(e for cal, e in calendar_events(client, day, use_work)
-                     if cal == target and e["id"] == event["id"])
+        saved = result.get("response_data", result)
     actual = saved["start"].get("dateTime") or saved["start"].get("date")
     expected = begin if start else day
     observed = datetime.fromisoformat(actual) if start else date.fromisoformat(actual)
@@ -598,12 +617,39 @@ def apply_option(client, state, key, plan, messages, now, use_work, group):
     state["plans"].setdefault(key, {})[str(day)] = {
         "day": str(day), "id": saved["id"], "start": start, "hold": hold,
         "tentative": tentative, "etag": saved.get("etag"), "title": plan["title"],
-        "scope": scope, "group": group,
+        "scope": scope, "group": group, "estimated": estimated, "place": place,
         "proposal": (previous or {}).get("proposal") or messages[plan["evidence"]].get("time"),
     }
     state["outbox"].append(note)
     save(state)
     return True
+
+
+def patch_hold(client, target, event, changes, day, use_work):
+    response = client.tools.proxy(
+        endpoint=event_url(target, event["id"]), method="PATCH",
+        connected_account_id=WORK_ACCOUNT if target == WORK else PERSONAL_ACCOUNT,
+        body=changes,
+        parameters=[{"name": "If-Match", "type": "header", "value": event["etag"]},
+                    {"name": "sendUpdates", "type": "query", "value": "none"}])
+    if response.status == 412:
+        return
+    if response.status != 200:
+        raise RuntimeError("Calendar update failed")
+    saved = next(e for cal, e in calendar_events(client, day, use_work)
+                 if cal == target and e["id"] == event["id"])
+    if not saved.get("etag") or saved.get("attendees") or (
+            saved.get("extendedProperties") != event.get("extendedProperties")):
+        raise ValueError("Calendar update not verified")
+    for field in ("summary", "location", "description", "start", "end"):
+        expected = changes.get(field, event.get(field))
+        actual = saved.get(field)
+        if field in ("start", "end") and "dateTime" in expected:
+            if datetime.fromisoformat(actual["dateTime"]) == datetime.fromisoformat(expected["dateTime"]):
+                continue
+        if actual != expected:
+            raise ValueError("Calendar update not verified")
+    return saved
 
 
 def event_url(target, event_id):
@@ -619,31 +665,40 @@ def unchanged_hold(event, item, key):
             == digest(key + item["day"]))
 
 
+def agreement(plan, messages, resolution, previous):
+    if not isinstance(resolution, dict) or plan.get("sole"):
+        return False
+    index = resolution.get("index")
+    if not quoted(messages, index, resolution.get("quote")) or not followups(messages, index, resolution):
+        return False
+    if index < plan["evidence"] or not previous.get("proposal"):
+        return False
+    proposals = [i for i, m in enumerate(messages[:index])
+                 if m["me"] and m.get("time") == previous["proposal"]]
+    if len(proposals) != 1 or plan["evidence"] < proposals[0]:
+        return False
+    support = resolution.get("support")
+    if type(support) is not int or not 0 <= support < index:
+        return False
+    if support < proposals[0] or messages[index]["me"] == messages[support]["me"]:
+        return False
+    if plan["accept"] != (index if messages[index]["me"] else support):
+        return False
+    if plan["evidence"] not in (proposals[0], support, index):
+        return False
+    if not quoted(messages, support, resolution.get("support_quote")):
+        return False
+    if UNCERTAIN.search(messages[index]["text"]):
+        return False
+    if not messages[index]["me"]:
+        return not UNCERTAIN.search(messages[support]["text"])
+    # A concrete question from the contact can be accepted by Damon.
+    return not UNCERTAIN.search(messages[support]["text"].rstrip().rstrip("?"))
+
+
 def release_alternatives(client, state, key, plan, messages, resolution, now, use_work):
     """Only release unchanged, explicitly superseded holds from this proposal."""
-    if not isinstance(resolution, dict):
-        return
-    quote = resolution.get("quote")
     release = resolution.get("release")
-    index = exchange_end(messages)
-    if resolution.get("index", index) != index or index < plan["evidence"]:
-        return
-    if not isinstance(quote, str) or not quote.strip() or quote not in messages[index]["text"]:
-        return
-    if plan.get("sole") or not any(not msg["me"] for msg in messages[plan["evidence"]:]):
-        return
-    if messages[index]["me"] and plan["accept"] != index:
-        return
-    if not messages[index]["me"] and plan["accept"] >= index:
-        return
-    if UNCERTAIN.search(messages[index]["text"]):
-        return
-    if not messages[index]["me"] and UNCERTAIN.search(messages[plan["accept"]]["text"]):
-        return
-    if not re.search(r"\b(?:yes|agreed|confirmed|booked|deal|perfect|great|definitely|"
-                     r"works|sounds good|let.s|see you|done|settled|locked|that.s|"
-                     r"i.ll|we.ll|count me in|i.m in|can do|go with|sure|okay|ok)\b", quote, re.I):
-        return
     if not isinstance(release, list) or not 1 <= len(release) < MAX_OPTIONS:
         return
     records = tracked(state, key)
