@@ -233,6 +233,7 @@ async def run(
     on_text: Callable[[str], Awaitable[None]] | None = None,
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_tool_result: Callable[[str, str], Awaitable[None]] | None = None,
+    reply_only: bool = False,
 ) -> str:
     sweep_stale_homes()
     available = free_mb()
@@ -249,7 +250,12 @@ async def run(
             raise ValueError()
     except (OSError, ValueError, AttributeError) as exc:
         raise RuntimeError("ChatGPT login required") from exc
-    codex_home = _write_codex_home(mcp_servers, login_home)
+    # A reply-only pass must never replace the shared MCP config of another
+    # turn. Use a private work directory and opt out of all user config.
+    if reply_only:
+        codex_home = tempfile.mkdtemp(prefix="codex-home-", dir=_home_base())
+    else:
+        codex_home = _write_codex_home(mcp_servers, login_home)
     final_file = Path(codex_home, "final.txt")
     full_prompt = f"{system_prompt}\n\n{render_transcript(messages)}"
     env = {**os.environ, "CODEX_HOME": str(login_home)}
@@ -258,7 +264,8 @@ async def run(
     try:
         return await _run_proc(
             full_prompt, model, final_file, workdir, env,
-            images=_recent_image_paths(messages),
+            reply_only=reply_only,
+            images=() if reply_only else _recent_image_paths(messages),
             on_tool_use=on_tool_use, on_text=on_text, on_thinking=on_thinking,
         )
     finally:
@@ -267,13 +274,23 @@ async def run(
 
 async def _run_proc(
     full_prompt, model, final_file, workdir, env,
-    *, images=(), on_tool_use, on_text, on_thinking,
+    *, images=(), on_tool_use, on_text, on_thinking, reply_only=False,
 ) -> str:
     image_args: list[str] = []
     for image in images:
         image_args += ["-i", image]
+    options = ["--yolo"]
+    if reply_only:
+        options = [
+            "--ignore-user-config", "--ignore-rules", "--ephemeral",
+            "--skip-git-repo-check", "--sandbox", "read-only",
+            "--web-search", "disabled", "--no-subagents",
+            "--disable", "apps", "--disable", "plugins",
+            "--disable", "shell_tool", "--disable", "unified_exec",
+        ]
+        workdir = str(final_file.parent)
     proc = await asyncio.create_subprocess_exec(
-        "codex", "exec", "--json", "--yolo",
+        "codex", "exec", "--json", *options,
         *image_args,
         "-m", model,
         "--output-last-message", str(final_file),

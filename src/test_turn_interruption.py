@@ -66,9 +66,3 @@ class StopIntentTests(unittest.TestCase):
     def test_empty_and_none_are_safe(self):
         self.assertFalse(bot._is_stop_request(""))
         self.assertFalse(bot._is_stop_request(None))
-
-
-class WaitBudgetTests(unittest.TestCase):
-    def test_a_wedged_turn_cannot_strand_the_chat_for_ever(self):
-        self.assertGreater(bot.FOLLOWUP_WAIT_SECONDS, 0)
-        self.assertLessEqual(bot.FOLLOWUP_WAIT_SECONDS, 3600)

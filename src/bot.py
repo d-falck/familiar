@@ -10,6 +10,8 @@ import re
 import subprocess
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,7 +36,7 @@ import context_window
 import control_centre
 import fast_path
 import model_switch
-from agent import respond
+from agent import consolidate_reply, respond
 from feedback import Feedback, parse_callback, rated_keyboard, send_rated
 from history import History
 from refusal import (
@@ -133,13 +135,14 @@ JOB_PREAMBLE = (
     "Wait for Damon to answer before raising another decision.\n\n"
 )
 
-# A follow-up waits this long for the running turn before interrupting it
-# after all. Fifteen minutes was far too long: while an hours-long sweep
-# runs, every message is held for the full wait and the chat is simply dead
-# to him. Two minutes keeps a passing remark from destroying a job while
-# capping how long he can be locked out. There is no good value here — the
-# real fix is for long work not to occupy the reply slot at all.
-FOLLOWUP_WAIT_SECONDS = int(os.environ.get("FOLLOWUP_WAIT_SECONDS", "120"))
+@dataclass
+class DirectTurn:
+    """One delivery owner per session. Only unsteered inputs need another pass."""
+    ids: list[int] = field(default_factory=list)
+    pending: list[str] = field(default_factory=list)
+    steer: Callable[[str], Awaitable[bool]] | None = None
+    draft: str = ""
+    prior_inputs: list[str] = field(default_factory=list)
 
 
 def _is_stop_request(text: str) -> bool:
@@ -884,8 +887,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
 
     author = user.username or user.full_name
-    history.add_user(chat.id, author, text, thread_id=thread_id)
-
     # DMs and configured workspace groups: respond to every message. Other
     # groups: only @-mentions or replies to bot.
     if chat.type == "private" or chat.id in workspace_chat_ids:
@@ -904,6 +905,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             for e in (message.entities or message.caption_entities or [])
         )
     if not should_respond:
+        history.add_user(chat.id, author, text, thread_id=thread_id)
         return
 
     log.info("chat=%s %s triggered bot", chat.id, author)
@@ -946,7 +948,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 log.exception("failed to send debug message")
                 return
 
-    await set_reaction(REACTION_RECEIVED)
     last_streamed_text = {"value": None}
 
     async def send_to_main(text: str) -> None:
@@ -989,29 +990,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
             await asyncio.sleep(4)
 
-    async def run_turn() -> None:
-        typing = asyncio.create_task(keep_typing())
-        error = None
+    lock = _session_lock(bot_data, *key)
+    running = bot_data.setdefault("running_turns", {})
+    turns = bot_data.setdefault("direct_turns", {})
+
+    async def answer(messages: list[dict]) -> str:
+        async def on_steerable(send) -> None:
+            turn.steer = send
+
         try:
-            messages = _load_session_context(
-                history,
-                main_dm_chat_id=bot_data["main_dm_chat_id"],
-                chat_id=chat.id,
-                thread_id=thread_id,
-                workspace_chat_ids=workspace_chat_ids,
-            )
-            interrupted = bot_data.setdefault("interrupted_keys", set())
-            if (chat.id, thread_id) in interrupted:
-                interrupted.discard((chat.id, thread_id))
-                messages = messages + [{"role": "user", "content": INTERRUPTION_NOTE}]
-
-            async def on_steerable(send) -> None:
-                # Lets a message that arrives mid-turn be handed to this
-                # running session instead of cancelling it. The backend
-                # decides how; the handler just calls this.
-                bot_data.setdefault("steerers", {})[key] = send
-
-            reply = await respond(
+            return await respond(
                 messages,
                 on_tool_use=on_tool_use,
                 on_text=on_text,
@@ -1020,20 +1008,101 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 on_steerable=on_steerable,
                 **cfg,
             )
-        except asyncio.CancelledError:
-            # Superseded by a newer message in this session (interrupt-on-send).
-            # Abandon quietly: no reply, no assistant row, not marked handled —
-            # nothing is lost, the newer turn already has this message in its
-            # transcript. typing is stopped by the finally below.
-            log.info("turn superseded chat=%s thread=%s", chat.id, thread_id)
-            raise
-        except Exception as exc:
-            log.exception("respond failed")
-            error = exc
-            reply = _user_error_message(exc, cfg.get("model"))
+        finally:
+            turn.steer = None
+
+    async def follow_up(messages: list[dict], new: list[str]) -> str:
+        draft = turn.draft
+        original = "\n".join([messages[-1]["content"], *turn.prior_inputs])
+        turn.prior_inputs.extend(new)
+        if cfg.get("backend") == "codex" and not undeliverable_reason(draft) and not is_placeholder_reply(draft):
+            try:
+                combined = await consolidate_reply(
+                    original, draft, new, model=cfg["model"]
+                )
+                if combined and not is_placeholder_reply(combined) and not undeliverable_reason(combined):
+                    return combined
+            except Exception:
+                log.exception("reply consolidation failed, continuing with the draft")
+
+        # A distinct request may need tools. Only this batch is new work.
+        # Keep the actual draft in context, but out of durable chat history.
+        jobs = bot_data.get("jobs")
+        active_jobs = jobs.live(*key) if jobs else []
+        job_context = json.dumps([
+            {"kind": job["kind"], "status": job["status"], "prompt": job["prompt"]}
+            for job in active_jobs
+        ], ensure_ascii=False)
+        continuation = messages[:-1] + [
+            {"role": "user", "content": original},
+            {"role": "assistant", "content": draft},
+            {"role": "user", "content": "\n".join(new)},
+            {"role": "user", "content": (
+                "[Runtime: the preceding assistant answer is an UNSENT draft. "
+                "Its completed actions and queued jobs have already happened. "
+                "Only address outstanding work from the new messages. Do not "
+                "replay prior actions or queue another job for the same work. "
+                "Check current state and job status before any overlapping write. "
+                "Return one complete reply including the earlier results once. "
+                f"Active jobs for this session: {job_context}]"
+            )},
+        ]
+        result = await answer(continuation)
+        if undeliverable_reason(result) or is_placeholder_reply(result):
+            raise RuntimeError("follow-up did not produce a usable answer")
+        return result
+
+    async def run_turn() -> None:
+        typing = asyncio.create_task(keep_typing())
+        try:
+            await set_reaction(REACTION_RECEIVED)
+            # Capture all arrivals up to this snapshot exactly once.
+            async with lock:
+                messages = _load_session_context(
+                    history,
+                    main_dm_chat_id=bot_data["main_dm_chat_id"],
+                    chat_id=chat.id,
+                    thread_id=thread_id,
+                    workspace_chat_ids=workspace_chat_ids,
+                )
+                turn.pending.clear()
+                interrupted = bot_data.setdefault("interrupted_keys", set())
+                if key in interrupted:
+                    interrupted.discard(key)
+                    messages.append({"role": "user", "content": INTERRUPTION_NOTE})
+            error = None
+            try:
+                turn.draft = await answer(messages)
+            except Exception as exc:
+                log.exception("respond failed")
+                error = exc
+                turn.draft = _user_error_message(exc, cfg.get("model"))
+
+            while True:
+                if not turn.pending:
+                    await set_reaction(REACTION_ERROR if error or is_refusal(turn.draft) else None)
+                    await send_debug(f"⚠️ {error}" if error else f"✅ {turn.draft}")
+                async with lock:
+                    if not turn.pending:
+                        # Close admission through the send and history commit.
+                        # A later input belongs to the next turn.
+                        await deliver(turn.draft, error)
+                        return
+                    new, turn.pending = turn.pending, []
+                try:
+                    turn.draft = await follow_up(messages, new)
+                    error = None
+                except Exception as exc:
+                    log.exception("follow-up failed")
+                    error = exc
+                    turn.draft = (
+                        _sanitize_direct_reply(turn.draft)
+                        + "\n\nI couldn’t finish the follow-up. Please resend that part."
+                    )
         finally:
             typing.cancel()
 
+    async def deliver(reply: str, error: Exception | None) -> None:
         # Some provider failures are serialized into an otherwise successful
         # assistant message rather than raised. Sanitize those too, before the
         # reply reaches history, debug output, or Telegram.
@@ -1088,8 +1157,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # user still gets told (they're waiting on us), but storing the raw
         # string costs context forever and re-feeds it to the classifier on
         # every later turn. A 24%-of-the-DB pile of these built up before this.
-        await set_reaction(REACTION_ERROR if error or refused else None)
-        await send_debug(f"⚠️ {error}" if error else f"{'⚠️' if refused else '✅'} {reply}")
         # If the final reply is identical to the last text block we already
         # streamed, skip it — no point duplicating the message.
         if error or sent_reply != last_streamed_text["value"]:
@@ -1105,80 +1172,46 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # Mark fully handled only now (turn done + reply sent) so a redelivery
         # after a restart can't fire a duplicate, while an interrupted turn
         # (which never reaches here) still re-runs and isn't lost.
-        _mark_handled(bot_data, update.update_id)
+        for update_id in turn.ids:
+            _mark_handled(bot_data, update_id)
 
-    if bot_data.get("interrupt_on_send", True):
-        # Interrupt-on-send: a new message in this session cancels the in-flight
-        # turn and starts a fresh one, which reloads the transcript (now holding
-        # BOTH the interrupted message and this one) and re-plans against the
-        # latest input. The swap (cancel prior + register new) is done under a
-        # short-held per-session lock so two near-simultaneous messages can't
-        # both start a turn; the turn itself runs OUTSIDE that lock. Different
-        # sessions (other topics / the DM) are unaffected and run in parallel.
-        running: dict = bot_data["running_turns"]
-        swap_lock = _session_lock(bot_data, chat.id, thread_id)
-
-        # A message that arrives mid-turn is steering, not a fresh request:
-        # hand it to the running session so the agent folds it into what it is
-        # already doing, exactly as a new message does in a Claude Code
-        # session. Nothing is cancelled, nothing is held, and nothing has to
-        # guess from the wording what the message meant — which is what both
-        # the earlier keyword lists were doing, and why they kept being wrong.
+    async with lock:
+        history.add_user(chat.id, author, text, thread_id=thread_id)
         prev = running.get(key)
-        if prev is not None and not prev.done():
-            send_to_running_turn = bot_data.get("steerers", {}).get(key)
-            steered = False
-            if send_to_running_turn is not None:
-                try:
-                    steered = await send_to_running_turn(text)
-                except Exception:
-                    log.exception("steering the running turn failed")
-            if steered:
-                log.info(
-                    "steered a mid-turn message into the running session "
-                    "chat=%s thread=%s",
-                    chat.id,
-                    thread_id,
-                )
-                _mark_handled(bot_data, update.update_id)
-                return
-            # Nothing to steer yet (the turn may not have opened its session)
-            # or the backend would not take it. Wait briefly rather than
-            # destroying the work, then interrupt as a last resort.
-            if not _is_stop_request(text):
-                log.info(
-                    "no steerable session; holding follow-up chat=%s thread=%s",
-                    chat.id,
-                    thread_id,
-                )
-                await asyncio.wait({prev}, timeout=FOLLOWUP_WAIT_SECONDS)
-
-        async with swap_lock:
-            prev = running.get(key)
-            if prev is not None and not prev.done():
-                log.info("interrupting in-flight turn chat=%s thread=%s", chat.id, thread_id)
+        turn = turns.get(key)
+        if prev and not prev.done() and turn:
+            if bot_data.get("interrupt_on_send", True) and _is_stop_request(text):
                 prev.cancel()
                 bot_data.setdefault("interrupted_keys", set()).add(key)
-            task = asyncio.create_task(run_turn())
-            running[key] = task
-            bot_data.setdefault("turn_started", {})[key] = asyncio.get_running_loop().time()
-        try:
-            await task
-        except asyncio.CancelledError:
-            # This turn was itself superseded by a later message — fine.
-            pass
-        finally:
-            if running.get(key) is task:
-                running.pop(key, None)
-                bot_data["turn_started"].pop(key, None)
-                # The session is finished; steering into it would silently go
-                # nowhere, so forget the id rather than leave a stale one.
-                bot_data.get("steerers", {}).pop(key, None)
-    else:
-        # Legacy: serialize turns within a session — a follow-up waits for the
-        # prior turn rather than interrupting it.
-        async with _session_lock(bot_data, chat.id, thread_id):
-            await run_turn()
+                turn = DirectTurn(ids=turn.ids.copy())
+            else:
+                turn.ids.append(update.update_id)
+                if turn.steer and not turn.pending:
+                    try:
+                        if await turn.steer(text):
+                            turn.prior_inputs.append(text)
+                            return
+                    except Exception:
+                        log.exception("steering the running turn failed")
+                turn.pending.append(text)
+                return
+        else:
+            turn = DirectTurn()
+        turn.ids.append(update.update_id)
+        turns[key] = turn
+        task = asyncio.create_task(run_turn())
+        running[key] = task
+        bot_data.setdefault("turn_started", {})[key] = asyncio.get_running_loop().time()
+    try:
+        await task
+    except asyncio.CancelledError:
+        if running.get(key) is task:
+            raise
+    finally:
+        if running.get(key) is task:
+            running.pop(key, None)
+            turns.pop(key, None)
+            bot_data["turn_started"].pop(key, None)
 
 
 def _seconds_to_next_boundary(interval_seconds: int, tz) -> float:
@@ -1498,6 +1531,7 @@ async def _run() -> None:
     # running_turns maps (chat_id, thread_id) -> the live turn's asyncio Task.
     # Set INTERRUPT_ON_SEND=false to fall back to serialized (queued) turns.
     app.bot_data["running_turns"] = {}
+    app.bot_data["turn_started"] = {}
     app.bot_data["interrupt_on_send"] = (
         os.environ.get("INTERRUPT_ON_SEND", "true").lower() == "true"
     )
