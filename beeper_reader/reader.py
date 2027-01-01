@@ -64,7 +64,7 @@ class Reader(BaseHTTPRequestHandler):
             result = subprocess.run(["beeper", *args, "--target=server", "--read-only", "--json"],
                                     capture_output=True, timeout=25, check=True)
             payload = json.loads(result.stdout)
-            if path.endswith("/history") and len(payload.get("data") or []) >= 1000000:
+            if self.path.endswith("/history") and len(payload.get("data") or []) >= 1000000:
                 return self.send_error(503)
             body = json.dumps(payload).encode()
         except (OSError, ValueError, subprocess.SubprocessError):
