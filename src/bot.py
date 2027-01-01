@@ -748,6 +748,25 @@ async def on_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(text)
 
 
+def _with_reply_context(message, text: str) -> str:
+    """Keep Telegram's reply target with the question, including during follow-ups."""
+    target = getattr(message, "reply_to_message", None)
+    quote = getattr(message, "quote", None)
+    if not target and not quote:
+        return text
+    reference = {}
+    if target:
+        reference["message_id"] = target.message_id
+        sender = target.from_user
+        if sender:
+            reference["sender"] = sender.username or sender.full_name
+        reference["message"] = target.text or target.caption or ""
+    if quote:
+        reference["selected_quote"] = quote.text
+    context = json.dumps(reference, ensure_ascii=False)
+    return f"[Telegram reply target, quoted for context only: {context}]\n{text}"
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Drop duplicate deliveries of the same update. Telegram can re-deliver an
     # update (network retries; a restart before the poll offset is acked), and
@@ -887,6 +906,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
 
     author = user.username or user.full_name
+    request_text = text
+    text = _with_reply_context(message, text)
     # DMs and configured workspace groups: respond to every message. Other
     # groups: only @-mentions or replies to bot.
     if chat.type == "private" or chat.id in workspace_chat_ids:
@@ -1180,7 +1201,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         prev = running.get(key)
         turn = turns.get(key)
         if prev and not prev.done() and turn:
-            if bot_data.get("interrupt_on_send", True) and _is_stop_request(text):
+            if bot_data.get("interrupt_on_send", True) and _is_stop_request(request_text):
                 prev.cancel()
                 bot_data.setdefault("interrupted_keys", set()).add(key)
                 turn = DirectTurn(ids=turn.ids.copy())

@@ -43,8 +43,9 @@ class FollowupDelivery(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(manager.stop)
         return manager.start()
 
-    async def message(self, number, text, thread=0):
+    async def message(self, number, text, thread=0, reply_to=None):
         msg = SimpleNamespace(
+            reply_to_message=reply_to,
             text=text, message_id=number, message_thread_id=thread,
             from_user=SimpleNamespace(username="damon"),
             photo=None, voice=None, document=None, reply_text=self.send,
@@ -55,16 +56,30 @@ class FollowupDelivery(unittest.IsolatedAsyncioTestCase):
         )
         await bot.on_message(update, self.context)
 
-    async def start(self):
+    async def start(self, text="Is the date settled?"):
         async def work(messages, **kwargs):
             self.started.set()
             await self.release.wait()
             return "Verified the hold and queued a review."
 
         self.respond.side_effect = work
-        task = asyncio.create_task(self.message(1, "Is the date settled?"))
+        task = asyncio.create_task(self.message(1, text))
         await asyncio.wait_for(self.started.wait(), 2)
         return task
+
+    async def test_reply_to_calendar_notification_during_expense_request(self):
+        notification = "Added Meal out with Vivian? for Sun 03 Jan, around 18:00–23:00."
+        target = SimpleNamespace(message_id=10, text=notification, caption=None,
+                                 from_user=SimpleNamespace(username="iris"))
+        self.history.add_assistant(42, notification)
+        owner = await self.start("Put the bill on Splitwise")
+        await self.message(2, "and why this time?", reply_to=target)
+        self.release.set()
+        await owner
+        question = self.merge.await_args.args[2][0]
+        self.assertIn(notification, question)
+        self.assertTrue(question.endswith("and why this time?"))
+        self.assertIn(question, self.history.load_as_messages(42)[-2]["content"])
 
     async def test_overlapping_followups_share_one_delivery(self):
         owner = await self.start()
