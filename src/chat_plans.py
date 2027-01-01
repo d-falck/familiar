@@ -18,6 +18,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from composio import Composio
+from calendar_audit import reject, review, trace
 from jobs import PLAN_INTERVAL
 
 log = logging.getLogger(__name__)
@@ -354,46 +355,49 @@ def duplicate(messages, now, plan, events):
     ids = decision["duplicate_ids"]
     if not isinstance(ids, list) or any(i not in {e["id"] for e in existing} for i in ids):
         raise ValueError("Invalid duplicate evidence")
+    trace("duplicate_review", count=len(ids))
     return bool(ids)
 
 
 def validate(plan, messages, source, now, multiple):
     day = date.fromisoformat(plan["day"])
     if str(day) != plan["day"] or not now.date() <= day <= now.date() + timedelta(days=366):
-        return False
+        return reject("day_range")
     for field in ("accept", "evidence"):
         index = plan[field]
         if type(index) is not int or not 0 <= index < len(messages):
-            return False
+            return reject("index_bounds")
     evidence = messages[plan["evidence"]]
     quote = plan["date_quote"].strip()
     if not quote or not re.search(r"(?<!\w)" + re.escape(quote) + r"(?!\w)", evidence["text"], re.I):
-        return False
+        return reject("date_quote")
     tentative = plan.get("tentative")
     if type(tentative) is not bool or plan["scope"] not in ("work", "personal"):
-        return False
+        return reject("scope_or_tentative")
     if not messages[plan["accept"]]["me"] and not (
             plan["scope"] == "personal" and not tentative and source == "Gmail" and plan.get("sole") is True):
-        return False
+        return reject("speaker")
     if multiple and (not tentative or not evidence["me"] or plan["accept"] != plan["evidence"]):
-        return False
+        return reject("multiple_evidence")
     ordinal = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)", quote, re.I)
     if ordinal:
         if int(ordinal[1]) != day.day:
-            return False
+            return reject("ordinal_day")
         if evidence.get("time"):
             sent = datetime.fromisoformat(evidence["time"]).astimezone(LONDON).date()
             if not sent <= day <= sent + timedelta(days=31):
-                return False
+                return reject("ordinal_range")
     for field in ("start", "end", "before"):
         value = plan.get(field, "")
         if value and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
-            return False
+            return reject("time_format")
     title = " ".join(plan["title"].split()).strip("?")
     if not title or len(title) > 100 or not re.fullmatch(r"[\w ’'&(),.\-]+", title):
-        return False
+        return reject("title_format")
     plan["title"] = title
-    return isinstance(plan["place"], str)
+    if not isinstance(plan["place"], str):
+        return reject("place_format")
+    return True
 
 
 def quoted(messages, index, quote):
@@ -418,63 +422,76 @@ def followups(messages, index, decision):
 
 def update_preference(client, state, key, messages, pending, preference, now):
     if not isinstance(preference, dict):
-        return
+        return reject("preference_shape")
     index = preference.get("evidence")
     quote = preference.get("quote")
     if not quoted(messages, index, quote) or not followups(messages, index, preference):
-        return
+        return reject("preference_evidence")
     message = messages[index]
     if message["me"] or not message.get("time"):
-        return
+        return reject("preference_speaker")
     text = message["text"].strip()
     sent = datetime.fromisoformat(message["time"]).astimezone(LONDON)
     day = preference.get("day")
     if not isinstance(day, str) or not any(option["day"] == day for option in pending):
-        return
+        return reject("preference_day")
     ordinal = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)", quote, re.I)
     if ordinal and int(ordinal[1]) != date.fromisoformat(day).day:
-        return
+        return reject("preference_ordinal")
     item = tracked(state, key)[day]
     if item.get("scope") not in ("personal", "work") or not item.get("tentative"):
-        return
+        return reject("preference_scope")
     if not item.get("etag") or not item.get("proposal"):
-        return
+        return reject("preference_tracking")
     if sent <= datetime.fromisoformat(item["proposal"]):
-        return
+        return reject("preference_order")
     if item.get("preferred_at") and sent <= datetime.fromisoformat(item["preferred_at"]):
-        return
+        return reject("preference_stale")
     proposal = preference.get("proposal")
     if type(proposal) is not int or not 0 <= proposal < index:
-        return
+        return reject("preference_index")
     if not messages[proposal]["me"] or messages[proposal].get("time") != item["proposal"]:
-        return
+        return reject("preference_proposal")
     work = item["scope"] == "work"
     if work and not work_connected(client):
-        return
+        return reject("preference_account")
     target = WORK if work else PRIVATE
     date_value = date.fromisoformat(day)
     events = list(calendar_events(client, date_value, work))
     matches = [e for cal, e in events if cal == target and e["id"] == item["id"]]
     if len(matches) != 1:
-        return
+        return reject("preference_match")
     event = matches[0]
     if not unchanged_hold(event, item, key):
-        return
+        return reject("preference_revision")
     if "dateTime" in event["start"] and datetime.fromisoformat(event["start"]["dateTime"]) <= now:
-        return
+        return reject("preference_past")
     note = "Proposed date, awaiting agreement. " + text[:240]
     for followup in messages[index + 1:]:
         note += " " + followup["text"].strip()[:160]
     description = event.get("description") or ""
     if note in description:
-        return
+        return reject("preference_unchanged")
     description = description + "\n\n" + note if description else note
     saved = patch_hold(client, target, event, {"description": description}, date_value, work)
     if not saved:
-        return
+        return reject("preference_patch")
     item.update(etag=saved["etag"], preferred_at=message["time"])
     queue_notice(state, key, item, f"{item['title']} looks most likely on {date_value:%a %d %b}. I’ve kept the other options open.")
     save(state)
+    trace("preference_updated")
+
+
+def retry_evidence(state, key, fingerprint):
+    """Allow one fresh review of a rejected answer, before any calendar write."""
+    activity = state.get("queue", {}).get(key)
+    if activity is None or activity.get("retried") == fingerprint:
+        return reject("evidence_rejected")
+    activity["retried"] = fingerprint
+    state["decisions"].pop(key, None)
+    save(state)
+    trace("evidence_retry")
+    return True
 
 
 def record(client, state, key, stamp, messages, source, now, lock=None):
@@ -514,6 +531,8 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
                 k: event.get(k) for k in ("summary", "start", "end", "location", "description")}
             view["editable"] = bool(event and unchanged_hold(event, item, key))
         pending.append(view)
+    trace("context", count=len(messages), new=sum(m.get("new") is True for m in messages),
+          holds=len(pending), editable=sum(bool(item.get("editable")) for item in pending))
     # Keep the decision across a calendar failure, but never apply it to a changed exchange.
     cache = state.setdefault("decisions", {})
     fingerprint = digest(json.dumps([stamp, messages], sort_keys=True))
@@ -523,7 +542,9 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
         if lock is not None:
             fcntl.flock(lock, fcntl.LOCK_UN)
         try:
+            trace("model_started")
             result = classify(messages, now, pending)
+            trace("model_null" if result is None else "model_answer")
         finally:
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -539,19 +560,25 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
             cache[key] = {"fingerprint": fingerprint, "result": result}
             save(state)
     else:
+        trace("model_cached")
         result = cache[key]["result"]
     if pending:
         if isinstance(result, dict) and "preference" in result:
+            trace("preference")
             update_preference(client, state, key, messages, pending, result["preference"], now)
             return
-    if not isinstance(result, dict):
+    if result is None:
         return
+    if not isinstance(result, dict):
+        return reject("decision_shape")
     if "logistics" in result:
+        trace("logistics")
         update_logistics(client, state, key, messages, result["logistics"], now)
         return
     options = result.get("options", [result])
     if not isinstance(options, list) or not 1 <= len(options) <= MAX_OPTIONS:
-        return
+        return reject("option_count")
+    trace("options", count=len(options))
     if len(options) == 1 and isinstance(options[0], dict):
         option = options[0]
         previous = records.get(option.get("day")) if isinstance(option.get("day"), str) else None
@@ -559,47 +586,47 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
             align_resolution(option, result.get("resolution"), messages, previous)
     try:
         if not all(validate(p, messages, source, now, len(options) > 1) for p in options):
-            return
+            return retry_evidence(state, key, fingerprint)
     except (KeyError, ValueError, TypeError, AttributeError):
-        return
+        return reject("option_format")
     first = options[0]
     agreed = False
     if len(options) == 1 and first["day"] in records:
         previous = records[first["day"]]
         if previous.get("scope") != first["scope"]:
-            return
+            return reject("scope_changed")
         agreed = not first["tentative"] and agreement(first, messages, result.get("resolution"), previous)
         if previous.get("tentative") and not first["tentative"] and not agreed:
-            return
+            return retry_evidence(state, key, fingerprint)
         if not agreed and previous.get("proposal") != messages[first["evidence"]].get("time"):
-            return
+            return reject("old_proposal")
         if previous.get("title") and not agreed:
             first["title"] = previous["title"]
     days = {p["day"] for p in options}
     quotes = {(p["evidence"], p["date_quote"].strip().casefold()) for p in options}
     if len(days) != len(options) or len(quotes) != len(options):
-        return
+        return reject("repeated_options")
     if any(p["scope"] != first["scope"] for p in options):
-        return
+        return reject("mixed_scopes")
     use_work = work_connected(client)
     if first["scope"] == "work" and not use_work:
-        return
+        return reject("work_unavailable")
     groups = {records[d]["group"] for d in days if d in records and records[d].get("group")}
     if len(options) > 1 and any(
             records[p["day"]].get("proposal") and
             records[p["day"]]["proposal"] != messages[p["evidence"]].get("time")
             for p in options if p["day"] in records):
-        return
+        return reject("different_proposals")
     if result.get("group"):
         group_id = result["group"]
         if not isinstance(group_id, str) or not any(
                 item.get("group") == group_id and item.get("tentative") and item.get("scope") == first["scope"]
                 and item.get("proposal") in {m.get("time") for m in messages if m["me"]}
                 for item in pending):
-            return
+            return reject("group_mismatch")
         groups.add(group_id)
     if len(groups) > 1:
-        return
+        return reject("mixed_groups")
     group = next(iter(groups), digest(key + stamp))
     # Retain dates even when a duplicate prevented creation of an Iris hold.
     # A date is lookup context only. It never grants ownership of an event.
@@ -614,35 +641,35 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
 
 def update_logistics(client, state, key, messages, details, now):
     if not isinstance(details, dict):
-        return
+        return reject("logistics_shape")
     matches = [item for item in tracked(state, key).values()
                if item["id"] == details.get("id") and not item.get("released")
                and item.get("tentative") is False and item["day"] >= str(now.date())]
     if len(matches) != 1:
-        return
+        return reject("logistics_match")
     item = matches[0]
     evidence = details.get("evidence")
     if not isinstance(evidence, list) or not evidence or not all(
             isinstance(link, dict) and quoted(messages, link.get("index"), link.get("quote"))
             for link in evidence):
-        return
+        return reject("logistics_evidence")
     latest = max(link["index"] for link in evidence)
     stamp = messages[latest]["time"]
     if not stamp or not item.get("etag") or not item.get("group"):
-        return
+        return reject("logistics_tracking")
     if item.get("logistics_at") and datetime.fromisoformat(stamp) <= datetime.fromisoformat(item["logistics_at"]):
-        return
+        return reject("logistics_old")
     start, end, place = (details.get(k, "") for k in ("start", "end", "place"))
     if not all(isinstance(value, str) for value in (start, end, place)) or len(place) > 160:
-        return
+        return reject("logistics_format")
     if not (start or end or place) or any(
             value and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) for value in (start, end)):
-        return
+        return reject("logistics_details")
     work = item["scope"] == "work"
     if item["scope"] not in ("work", "personal") or (work and not work_connected(client)):
-        return
+        return reject("logistics_account")
     if end and not start and not item.get("start"):
-        return
+        return reject("logistics_start")
     plan = dict(item, start=start, end=end, place=place, evidence=latest)
     apply_option(client, state, key, plan, messages, now, work, item["group"], logistics=True)
 
@@ -666,7 +693,7 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
         finish = (datetime.strptime(f"{day} {end}", "%Y-%m-%d %H:%M").replace(tzinfo=LONDON)
                   if end else begin + timedelta(hours=1))
         if begin <= now or not begin < finish <= begin + timedelta(hours=12):
-            return
+            return reject("window_bounds")
         times = {"start_datetime": begin.isoformat(), "end_datetime": finish.isoformat()}
     else:
         times = {"start_date": str(day), "end_date": str(day + timedelta(days=1))}
@@ -677,35 +704,35 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
         props = event.get("extendedProperties", {}).get("private", {})
         if props.get("iris_plan") == marker or (previous and previous["id"] == event["id"]):
             if match or (previous and previous["id"] != event["id"]):
-                return
+                return reject("ambiguous_match")
             match = (cal, event)
             continue
         if start and blocks_time(event):
             if datetime.fromisoformat(event["start"]["dateTime"]) < finish and datetime.fromisoformat(event["end"]["dateTime"]) > begin:
                 clashes.append(event.get("summary", "another event"))
     if previous and not match:
-        return  # Damon removed the event.
+        return reject("missing_event")
     if match:
         cal, event = match
         if cal != target or event.get("attendees") or event.get("extendedProperties", {}).get("private", {}).get("iris_plan") != marker:
-            return
+            return reject("ownership")
         if not previous or previous.get("released") or not previous.get("etag"):
-            return
+            return reject("untracked")
         if not unchanged_hold(event, previous, key):
-            return
+            return reject("revision")
         if tentative and not previous.get("tentative"):
-            return
+            return reject("settled")
         if tentative and previous.get("proposal") != messages[plan["evidence"]].get("time"):
-            return
+            return reject("proposal_mismatch")
         existing_place = event.get("location", "")
         if not logistics and existing_place and place and existing_place != place:
-            return
+            return reject("location_changed")
         place = place or existing_place
         if "dateTime" in event["start"]:
             existing = datetime.fromisoformat(event["start"]["dateTime"]).astimezone(LONDON)
             existing_end = datetime.fromisoformat(event["end"]["dateTime"]).astimezone(LONDON)
             if existing <= now or existing.date() != day or previous.get("start") and existing.strftime("%H:%M") != previous["start"]:
-                return
+                return reject("time_changed")
             if estimated:
                 begin, finish = existing, existing_end
                 start = existing.strftime("%H:%M")
@@ -714,12 +741,12 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
                     finish = datetime.combine(day, datetime.strptime(plan["end"], "%H:%M").time(), LONDON)
             elif not logistics and not previous.get("estimated", previous.get("hold")):
                 if begin != existing or (end and finish != existing_end):
-                    return
+                    return reject("start_changed")
                 finish = existing_end
             elif not end and (begin == existing or previous.get("duration_minutes")):
                 finish = begin + timedelta(minutes=previous["duration_minutes"]) if previous.get("duration_minutes") else existing_end
             if not begin < finish <= begin + timedelta(hours=12):
-                return
+                return reject("duration_bounds")
         hold = tentative or estimated
         title = plan["title"] + ("?" if hold else "")
         if logistics and not plan["start"]:
@@ -734,16 +761,23 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
                            transparency="opaque")
         if not changes:
             if previous["tentative"] != tentative or previous.get("estimated") != estimated:
+                date_settled = previous["tentative"] and not tentative
                 previous.update(tentative=tentative, estimated=estimated, hold=hold)
+                if date_settled and estimated and not logistics:
+                    detail = f"around {begin:%H:%M}–{finish:%H:%M}" if start else "time open"
+                    queue_notice(state, key, previous, f"{previous['title']} confirmed for {day:%a %d %b}, {detail}.")
                 save(state)
+                trace("tracker_updated")
+            else:
+                trace("unchanged")
             return not tentative
         saved = patch_hold(client, target, event, changes, day, use_work)
         if not saved:
-            return
+            return reject("patch_failed")
         action = "Updated"
     else:
         if duplicate(messages, now, plan, events):
-            return
+            return reject("duplicate")
         result = call(client, "GOOGLECALENDAR_CREATE_EVENT", calendar_id=target, summary=title,
                       location=place, timezone="Europe/London", create_meeting_room=False,
                       exclude_organizer=True, send_updates="none", **times,
@@ -779,6 +813,7 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
         state["plans"][key][str(day)]["duration_minutes"] = int((finish - begin).total_seconds() / 60)
     queue_notice(state, key, state["plans"][key][str(day)], note)
     save(state)
+    trace("calendar_updated" if match else "calendar_created")
     return True
 
 
@@ -915,6 +950,7 @@ def align_resolution(plan, resolution, messages, previous):
     for position, link in enumerate(links, index + 1):
         if link.get("index") != position or messages[position + offset]["text"].strip() != link.get("quote"):
             return
+    trace("indices_aligned")
     plan.update(accept=candidates[0], evidence=candidates[0])
     resolution.update(support=candidates[0], index=index + offset)
     for link in links:
@@ -923,42 +959,44 @@ def align_resolution(plan, resolution, messages, previous):
 
 def agreement(plan, messages, resolution, previous):
     if not isinstance(resolution, dict) or plan.get("sole"):
-        return False
+        return reject("resolution_shape")
     index = resolution.get("index")
     if not quoted(messages, index, resolution.get("quote")) or not followups(messages, index, resolution):
-        return False
+        return reject("selection_or_tail")
     if messages[index].get("new") is False and not any(
             msg.get("new") for msg in messages[index + 1:]):
-        return False
+        return reject("old_selection")
     if index < plan["evidence"] or not previous.get("proposal"):
-        return False
+        return reject("proposal_order")
     proposals = [i for i, m in enumerate(messages[:index])
                  if m["me"] and m.get("time") == previous["proposal"]]
     if len(proposals) != 1 or plan["evidence"] < proposals[0]:
-        return False
+        return reject("proposal_missing")
     support = resolution.get("support")
     if type(support) is not int or not 0 <= support < index:
-        return False
+        return reject("support_bounds")
     if support < proposals[0] or messages[index]["me"] == messages[support]["me"]:
-        return False
+        return reject("speaker_order")
     if plan["accept"] != (index if messages[index]["me"] else support):
-        return False
+        return reject("acceptance_index")
     if plan["evidence"] not in (proposals[0], support, index):
-        return False
+        return reject("evidence_index")
     if not quoted(messages, support, resolution.get("support_quote")):
-        return False
+        return reject("support_quote")
     if (resolution["quote"].strip() != messages[index]["text"].strip()
             or resolution["support_quote"].strip() != messages[support]["text"].strip()
             or any(link["quote"].strip() != messages[link["index"]]["text"].strip()
                    for link in resolution.get("followups", []))):
-        return False
+        return reject("full_quote")
     if resolution.get("basis") == "selection_with_logistics":
         # Bind the selection to the original offer and the contact's subsequent
         # messages. Sol decides meaning. A venue question alone is insufficient.
         return (not messages[index]["me"] and plan["evidence"] == support
                 and messages[support].get("time") == previous["proposal"]
                 and index + 1 < len(messages) and not messages[index + 1]["me"])
-    return resolution.get("basis") == "explicit"
+    if resolution.get("basis") != "explicit":
+        return reject("resolution_basis")
+    return True
 
 
 def delete_hold(client, target, event, day, use_work):
@@ -980,6 +1018,7 @@ def release_alternatives(client, state, key, plan, messages, resolution, now, us
     release = resolution.get("release")
     if not isinstance(release, list) or not 1 <= len(release) < MAX_OPTIONS:
         return
+    trace("release_requested", count=len(release))
     records = tracked(state, key)
     selected = records.get(plan["day"])
     if not selected or not selected.get("group") or not selected.get("etag") or selected.get("tentative"):
@@ -990,6 +1029,7 @@ def release_alternatives(client, state, key, plan, messages, resolution, now, us
             continue
         item = records.get(day)
         if not item or not item.get("tentative") or item.get("released") or not item.get("etag"):
+            trace("release_untracked")
             continue
         if not item.get("proposal") or not any(
                 msg["me"] and msg.get("time") == item["proposal"] for msg in messages):
@@ -1000,16 +1040,20 @@ def release_alternatives(client, state, key, plan, messages, resolution, now, us
         events = list(calendar_events(client, date_value, use_work))
         event = next((e for cal, e in events if cal == target and e["id"] == item["id"]), None)
         if not event or not unchanged_hold(event, item, key):
+            trace("release_revision")
             continue
         if not delete_hold(client, target, event, date_value, use_work):
+            trace("release_failed")
             continue
         item["released"] = True
+        trace("released")
         queue_notice(state, key, item, f"Freed up {date_value:%a %d %b} for {selected['title']}.")
         save(state)
 
 
 def queue_notice(state, key, item, text):
     """Bind a queued confirmation to the exact plan state that produced it."""
+    trace("notice_queued")
     state["outbox"].append(text)
     state.setdefault("notice_checks", {})[text] = {
         "key": key, "day": item["day"], "id": item["id"], "etag": item.get("etag"),
@@ -1050,26 +1094,45 @@ def scan(state, lock=None):
         since = datetime.fromisoformat(state[name]) - timedelta(minutes=10)
         try:
             feed = beeper(state, since) if name == "Beeper" else gmail(client, state, since)
-            queue.update(dict(feed))
+            discovered = dict(feed)
+            for key, activity in discovered.items():
+                if key in queue and queue[key].get("retried"):
+                    activity["retried"] = queue[key]["retried"]
+            queue.update(discovered)
             state[name] = now.isoformat()
             save(state)
+            with review(STATE):
+                trace("beeper_scan" if name == "Beeper" else "gmail_scan", count=len(discovered))
         except Exception as exc:
+            with review(STATE):
+                trace("beeper_failed" if name == "Beeper" else "gmail_failed")
             log.warning("Calendar scan %s failed (%s)", name, type(exc).__name__)
 
     for key, activity in list(queue.items()):
-        try:
-            stamp, message_id, messages = conversation(client, key, activity)
-            if messages and not already_seen(state, key, stamp, message_id):
-                mark_activity(state, key, messages)
-                record(client, state, key, stamp, messages, activity["source"], datetime.now(LONDON), lock)
-            state["seen"][key] = stamp
-            if key.startswith("b"):
-                state.setdefault("beeper_ids", {})[key] = message_id
-            state.get("decisions", {}).pop(key, None)
-            del queue[key]
-            save(state)
-        except Exception as exc:
-            log.warning("Calendar conversation failed (%s)", type(exc).__name__)
+        with review(STATE, key, activity.get("id") or activity["stamp"]):
+            try:
+                trace("reading")
+                stamp, message_id, messages = conversation(client, key, activity)
+                if not messages:
+                    trace("empty_history")
+                elif already_seen(state, key, stamp, message_id):
+                    trace("already_seen")
+                else:
+                    mark_activity(state, key, messages)
+                    if record(client, state, key, stamp, messages, activity["source"],
+                              datetime.now(LONDON), lock):
+                        continue
+                state["seen"][key] = stamp
+                if key.startswith("b"):
+                    state.setdefault("beeper_ids", {})[key] = message_id
+                state.get("decisions", {}).pop(key, None)
+                # A model call can reload the entire tracker after releasing the lock.
+                del state["queue"][key]
+                save(state)
+                trace("checkpoint", notices=len(state["outbox"]))
+            except Exception as exc:
+                trace("review_failed")
+                log.warning("Calendar conversation failed (%s)", type(exc).__name__)
 
 
 async def monitor(bot, history, chat_id):
@@ -1083,18 +1146,31 @@ async def monitor(bot, history, chat_id):
 
             def current(message):
                 with locked_state() as (state, _):
-                    return message in state["outbox"] and notice_current(state, message)
+                    check = state.get("notice_checks", {}).get(message, {})
+                    with review(STATE, check.get("key")):
+                        valid = message in state["outbox"] and notice_current(state, message)
+                        trace("notice_verified" if valid else "notice_stale")
+                        return valid
 
             for message in await asyncio.to_thread(run_scan):
-                if not history.has_assistant_prefix(chat_id, message) and await asyncio.to_thread(current, message):
+                duplicate_notice = history.has_assistant_prefix(chat_id, message)
+                valid_notice = not duplicate_notice and await asyncio.to_thread(current, message)
+                if valid_notice:
                     await bot.send_message(chat_id=chat_id, text=message)
                     history.add_assistant(chat_id, message)
                 with locked_state() as (state, _):
                     if state["outbox"] and state["outbox"][0] == message:
                         state["outbox"].pop(0)
-                        state.get("notice_checks", {}).pop(message, None)
+                        check = state.get("notice_checks", {}).pop(message, {})
                         save(state)
+                        with review(STATE, check.get("key")):
+                            if duplicate_notice:
+                                trace("notice_duplicate")
+                            elif valid_notice:
+                                trace("notice_sent")
         except Exception as exc:
+            with review(STATE):
+                trace("monitor_failed")
             log.warning("Calendar monitor failed (%s)", type(exc).__name__)
         elapsed = asyncio.get_running_loop().time() - started
         await asyncio.sleep(max(1, PLAN_INTERVAL - elapsed))

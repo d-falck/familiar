@@ -264,6 +264,11 @@ class CalendarOptions(unittest.TestCase):
         self.assertEqual(self.pending[0]["other_calendar_entries"][0]["id"], "personal")
         self.assertFalse(item["tentative"])
         self.assertTrue(item["estimated"])
+        self.assertEqual(len(self.state["outbox"]), 2)
+        with patch.object(plans, "Composio", return_value=self.client):
+            self.assertTrue(plans.notice_current(self.state, self.state["outbox"][-1]))
+        self.run_scan(result)
+        self.assertEqual(len(self.state["outbox"]), 2)
         self.assertEqual(self.events[other], original)
         self.assertEqual(self.writes, ["GOOGLECALENDAR_CREATE_EVENT"])
         with patch.object(plans, "Composio", return_value=self.client):
@@ -570,3 +575,44 @@ class CalendarInputs(unittest.TestCase):
             self.assertEqual(model.call_count, 1)
             self.assertFalse(state["queue"])
             self.assertFalse(state["decisions"])
+
+    def test_locked_checkpoint_and_private_diagnostics(self):
+        self.add_chat(1, "Sensitive conversation")
+        self.state["plans"]["b1"] = {"2099-01-01": {"day": "2099-01-01", "title": "Private plan"}}
+        plans.save(self.state)
+        with plans.locked_state() as (state, lock):
+            plans.scan(state, lock)
+        saved = json.loads(self.path.read_text())
+        self.assertFalse(saved["queue"])
+        self.assertFalse(saved["decisions"])
+        self.assertEqual(saved["beeper_ids"]["b1"], "1")
+        raw = self.path.with_suffix(".audit.jsonl").read_text()
+        for private in ("Sensitive conversation", "Private plan", "2099-01-01", "Shall we do"):
+            self.assertNotIn(private, raw)
+        rows = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual([row["stage"] for row in rows if "chat" in row],
+                         ["reading", "context", "model_started", "model_null", "checkpoint"])
+        self.assertEqual(self.path.with_suffix(".audit.jsonl").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.with_suffix(".audit.key").stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_evidence_retried_once_across_scans(self):
+        self.add_chat(1, "Private message")
+        invalid = {"options": [{"day": self.now.date().isoformat(), "accept": 0, "evidence": 0,
+                                "date_quote": "Invented evidence"}]}
+        with patch.object(plans, "classify", return_value=invalid) as model:
+            plans.save(self.state)
+            for attempt in range(3):
+                with plans.locked_state() as (state, lock):
+                    plans.scan(state, lock)
+                    self.assertEqual("b1" in state["queue"], attempt == 0)
+                    self.assertEqual("b1" in state["seen"], attempt != 0)
+                    self.assertFalse(state["decisions"])
+            self.assertEqual(model.call_count, 2)
+        raw = self.path.with_suffix(".audit.jsonl").read_text()
+        self.assertNotIn("Invented evidence", raw)
+        self.assertNotIn("Private message", raw)
+        stages = [json.loads(row)["stage"] for row in raw.splitlines()]
+        self.assertEqual(stages.count("date_quote"), 2)
+        self.assertEqual(stages.count("evidence_retry"), 1)
+        self.assertEqual(stages.count("evidence_rejected"), 1)
+        self.assertEqual(stages.count("checkpoint"), 1)
