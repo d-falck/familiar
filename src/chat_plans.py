@@ -230,7 +230,7 @@ def gmail(client, state, since):
 def conversation(client, key, activity):
     """Read the latest exchange, including any messages received during discovery."""
     if key.startswith("b"):
-        items = read_chat("/chats/" + key[1:] + "/messages")
+        items = read_chat("/chats/" + key[1:] + "/history")
         if not items or (activity["id"] and not any(item.get("id") == activity["id"] for item in items)
                          and datetime.fromisoformat(items[0]["timestamp"]) <= datetime.fromisoformat(activity["stamp"])):
             raise ValueError("Beeper history behind preview")

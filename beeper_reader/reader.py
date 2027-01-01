@@ -17,6 +17,10 @@ def command(path):
     match = re.fullmatch(r"/chats/([1-9][0-9]{0,17})/messages", path)
     if match:
         return ["messages", "list", "--chat=" + match.group(1), "--limit=20"]
+    match = re.fullmatch(r"/chats/([1-9][0-9]{0,17})/history", path)
+    if match:
+        # The CLI paginates internally. Keep the short preview endpoint for other callers.
+        return ["messages", "list", "--chat=" + match.group(1), "--full", "--limit=1000000"]
     return None
 
 
@@ -59,7 +63,10 @@ class Reader(BaseHTTPRequestHandler):
         try:
             result = subprocess.run(["beeper", *args, "--target=server", "--read-only", "--json"],
                                     capture_output=True, timeout=25, check=True)
-            body = json.dumps(json.loads(result.stdout)).encode()
+            payload = json.loads(result.stdout)
+            if path.endswith("/history") and len(payload.get("data") or []) >= 1000000:
+                return self.send_error(503)
+            body = json.dumps(payload).encode()
         except (OSError, ValueError, subprocess.SubprocessError):
             return self.send_error(503)
         self.send_response(200)

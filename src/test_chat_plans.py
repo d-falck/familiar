@@ -438,6 +438,7 @@ class CalendarInputs(unittest.TestCase):
     def read(self, path):
         if path == "/chats":
             return self.chats
+        self.assertTrue(path.endswith("/history"))
         return self.history[path.split("/")[2]]
 
     def execute(self, tool, **kwargs):
