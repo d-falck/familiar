@@ -132,7 +132,10 @@ JOB_PREAMBLE = (
     "if there is genuinely nothing worth sending. For triage, keep the "
     "decision list in the report. In chat, explain the result and ask at "
     "most one question about one item, with enough context to answer it. "
-    "Wait for Damon to answer before raising another decision.\n\n"
+    "Wait for Damon to answer before raising another decision. "
+    "Before reporting calendar results, verify the current calendar and tracker and check "
+    "the conversation for confirmations already sent. Report only fresh, verified outcomes. "
+    "After a restart, check the job's saved progress and deployed revision before repeating work.\n\n"
 )
 
 @dataclass

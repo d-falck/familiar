@@ -237,6 +237,46 @@ class CalendarOptions(unittest.TestCase):
         self.assertEqual(self.events[day]["summary"], "Meet Maxi Purewal")
         self.assertEqual(self.state["plans"]["b30"][day]["proposal"], proposal)
 
+    def test_batched_choice_with_shifted_indices_and_user_entry(self):
+        day, other = "2027-01-03", "2027-01-02"
+        self.messages = [
+            dict(me=False, text="Lunch this weekend?", time="2026-12-28T15:30:00+00:00"),
+            dict(me=True, text="Saturday or Sunday?", time="2026-12-28T15:40:00+00:00"),
+            dict(me=False, text="Sunday works!", time="2026-12-28T16:01:00+00:00", new=True),
+            dict(me=False, text="Somewhere inexpensive please", time="2026-12-28T16:02:00+00:00", new=True),
+        ]
+        option = dict(self.options[0], day=day, title="Lunch with a friend", date_quote="Sunday", window="lunch")
+        self.events[other] = dict(id="personal", etag="original", summary="Lunch?", start={"date": other})
+        original = copy.deepcopy(self.events[other])
+        with patch.object(plans, "duplicate", side_effect=lambda *args: bool(args[-1])):
+            self.run_scan({"options": [dict(option, day=other, date_quote="Saturday"), option]})
+        item = self.state["plans"]["b30"][day]
+        self.assertTrue(item["tentative"])
+        result = {"options": [dict(option, accept=0, evidence=0, tentative=False)], "resolution": {
+            "basis": "explicit", "index": 1, "quote": self.messages[2]["text"], "support": 0,
+            "support_quote": self.messages[1]["text"], "release": [other],
+            "followups": [{"index": 2, "quote": self.messages[3]["text"]}]}}
+        for changes in ({"quote": "Sunday"}, {"support_quote": "Sunday?"}, {"followups": []},
+                        {"followups": [{"index": 3, "quote": self.messages[3]["text"]}]}):
+            self.run_scan(dict(result, resolution=dict(result["resolution"], **changes)))
+            self.assertTrue(item["tentative"])
+        self.run_scan(result)
+        self.assertEqual(self.pending[0]["other_calendar_entries"][0]["id"], "personal")
+        self.assertFalse(item["tentative"])
+        self.assertTrue(item["estimated"])
+        self.assertEqual(self.events[other], original)
+        self.assertEqual(self.writes, ["GOOGLECALENDAR_CREATE_EVENT"])
+        with patch.object(plans, "Composio", return_value=self.client):
+            self.assertFalse(plans.notice_current(self.state, self.state["outbox"][0]))
+
+    def test_queued_notice_checks_live_revision(self):
+        self.run_scan(self.options[0])
+        note = self.state["outbox"][0]
+        with patch.object(plans, "Composio", return_value=self.client):
+            self.assertTrue(plans.notice_current(self.state, note))
+            self.events["2027-01-02"]["etag"] = "independent edit"
+            self.assertFalse(plans.notice_current(self.state, note))
+
     def test_preference_guards(self):
         preference = self.narrow()
         day = "2026-12-31"
@@ -484,6 +524,19 @@ class CalendarInputs(unittest.TestCase):
         self.chats[0]["preview"] = new
         plans.scan(self.state)
         self.assertEqual(len(self.calls), 4)
+
+    def test_activity_boundary_includes_all_new_messages_with_equal_timestamps(self):
+        self.add_chat(1, "Proposal")
+        plans.scan(self.state)
+        first = dict(id="new1", timestamp=self.stamp, text="That works")
+        last = dict(id="new2", timestamp=self.stamp, text="Where?")
+        self.history["1"][:0] = [last, first]
+        self.chats[0]["preview"] = last
+        plans.scan(self.state)
+        plans.scan(self.state)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual([m["new"] for m in self.calls[-1][0]], [False, False, True, True])
+        self.assertEqual(self.state["beeper_ids"]["b1"], "new2")
 
     def test_stale_read_and_failure_do_not_block_later_items(self):
         self.add_chat(1, "One")
