@@ -104,9 +104,14 @@ if __name__ == "__main__":
     link = config / "profiles/server"
     if not link.is_symlink():
         link.symlink_to(profile)
+    # The verified iris2 profile was promoted to the server target.
+    # Use its persistent data and port when restarting the reader.
+    target = json.loads((config / "targets/server.json").read_text())
+    port = target["port"]
+    profile_name = {23374: "server", 23375: "iris2"}[port]
     runtime = subprocess.Popen([
-        str(config / "bin/beeper-server"), "--host=127.0.0.1", "--port=23374",
-        "--data-dir=" + str(link / "server"),
+        str(config / "bin/beeper-server"), "--host=127.0.0.1", f"--port={port}",
+        "--data-dir=" + str(link / profile_name),
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with PrivateServer((os.environ["FLY_PRIVATE_IP"], 8080), Reader) as server:
         server.timeout = 5
