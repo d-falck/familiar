@@ -197,6 +197,68 @@ class CalendarOptions(unittest.TestCase):
             self.assertEqual(len(self.writes), 1)
             self.assertTrue(self.state["plans"]["b30"]["2027-01-01"]["released"])
 
+    def test_local_override_only_allows_a_fresh_offer_from_damon(self):
+        pause = dict(group="paused", day="2026-12-31", proposal=self.messages[1]["time"], pause_scope="offer")
+        result = dict(new_offer_for="paused", options=[self.options[2]])
+        with patch.object(plans, "paused_plan", return_value=pause):
+            self.run_scan(dict(result, options=[self.options[1]]))
+            self.messages[2]["me"] = False
+            self.run_scan(result)
+            self.messages[2]["me"] = True
+            self.messages[2]["new"] = False
+            self.run_scan(result)
+            self.messages[2]["new"] = True
+            for scope in ("all", "tentative"):
+                pause["pause_scope"] = scope
+                self.run_scan(result)
+            self.assertFalse(self.writes)
+            pause["pause_scope"] = "offer"
+            self.run_scan(result)
+            self.assertEqual(len(self.writes), 1)
+            self.assertTrue(self.events["2027-01-01"]["summary"].endswith("?"))
+
+    def test_pause_scopes_and_duplicate_notice(self):
+        self.messages[2]["text"] = "1st, 3:30-4:30pm or 5-6pm?"
+        self.messages.append(dict(me=False, text="The earlier one works!", new=True,
+                                  time="2026-12-28T19:10:00+00:00"))
+        pause = dict(group="paused", day="2027-01-01", proposal=self.messages[2]["time"])
+        decision = dict(paused_group="paused", options=[dict(
+            self.options[2], tentative=False, start="15:30", end="16:30", time_quote="3:30-4:30pm")],
+            resolution=dict(basis="explicit", index=3, support=2, quote=self.messages[3]["text"],
+                            support_quote=self.messages[2]["text"], release=[]))
+        withdrawn = dict(self.options[2], id="removed", released=True, proposal=pause["proposal"], group="paused")
+        self.state["plans"]["b30"] = {"2027-01-01": withdrawn}
+        with patch.object(plans, "paused_plan", return_value=pause):
+            self.run_scan(decision)
+            self.run_scan(decision)
+            self.assertFalse(self.writes)
+            notice, = self.state["outbox"]
+            self.assertIn("pause", notice)
+            with patch.object(plans, "conversation", return_value=(None, None, self.messages)), \
+                    patch.object(plans, "duplicate", side_effect=[False, True]), \
+                    patch.object(plans, "datetime", wraps=datetime) as clock, \
+                    patch.object(plans, "Composio", return_value=self.client):
+                clock.now.return_value = self.now
+                self.assertTrue(plans.notice_current(self.state, notice))
+                self.assertFalse(plans.notice_current(self.state, notice))
+            pause["pause_scope"] = "all"
+            self.run_scan(decision)
+            self.assertFalse(self.writes)
+            pause["pause_scope"] = "tentative"
+            self.assertFalse(plans.notice_current(self.state, notice))
+            for invalid in (dict(tentative=True), dict(time_quote="invented"), dict(option_id="removed")):
+                self.run_scan(dict(decision, options=[dict(decision["options"][0], **invalid)]))
+            self.run_scan(dict(decision, resolution=dict(decision["resolution"], release=["removed"])))
+            self.assertFalse(self.writes)
+            self.run_scan(decision)
+            self.run_scan(decision)
+            self.assertEqual(len(self.writes), 1)
+            event, = self.events.values()
+            self.assertEqual(event["start"]["dateTime"][11:16], "15:30")
+            self.assertEqual(event["end"]["dateTime"][11:16], "16:30")
+            self.assertTrue(withdrawn["released"])
+            self.assertEqual(pause["pause_scope"], "tentative")
+
     def test_separate_options_and_replay(self):
         self.run_scan({"options": self.options[:2]})
         self.run_scan({"options": self.options})
