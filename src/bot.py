@@ -272,8 +272,11 @@ def _format_macro_prompt(report: str) -> str:
             meals.append(f"{meal.lower()} — {item} ({calories} kcal / {protein}P)")
 
     prefix = "Macro check-in."
+    yesterday = re.search(r"^YESTERDAY IN NOTION: (\d+) item\(s\)$", report, re.MULTILINE)
     if already and int(already.group(1)):
         prefix = f"Already logged today: {already.group(2)} kcal / {already.group(3)}P."
+    elif already and yesterday and int(yesterday.group(1)) == 0:
+        prefix = "It’s been a couple of days since we logged food. Let’s pick up with today."
     if meals:
         return f"{prefix} Work meals: {'; '.join(meals)}. Did you eat all, most, some, or none of each? Anything else today?"
     return f"{prefix} Nothing pre-filled from work today. What did you eat?"
@@ -297,6 +300,7 @@ async def _send_daily_macro_prompt(telegram_bot, history) -> None:
     proc = await asyncio.create_subprocess_exec(
         "/app/.venv/bin/python3",
         MACRO_PROMPT_SCRIPT,
+        today,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
