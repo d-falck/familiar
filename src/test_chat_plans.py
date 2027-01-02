@@ -596,6 +596,67 @@ class CalendarOptions(unittest.TestCase):
         self.assertEqual(len(self.writes), 5)
         self.assertFalse(next(p for p in self.pending if p["day"] == day)["editable"])
 
+    def test_group_context_is_read_only(self):
+        self.narrow()
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+        item.update(tentative=False)
+        history = copy.deepcopy(self.messages)
+        self.messages = [dict(me=False, text="We said 3", time="2026-12-28T18:00:00Z")]
+        self.result = {"logistics": dict(id=item["id"], start="15:00",
+                                        evidence=[dict(index=0, quote="We said 3")])}
+        count = len(self.writes)
+        with patch.object(plans, "conversation", return_value=(None, None, history)):
+            plans.record(self.client, self.state, "b50", self.messages[0]["time"], self.messages,
+                         "Messenger", self.now, participants={"b50": {"friend", "other"}, "b30": {"friend"}})
+        context = next(entry for entry in self.pending if entry["id"] == item["id"])
+        self.assertEqual(context["conversation"], history)
+        self.assertTrue(context["context_only"])
+        self.assertFalse(context["editable"])
+        self.assertEqual(count, len(self.writes))
+        self.assertNotIn("b50", self.state["plans"])
+
+    def test_new_logistics_after_independent_retime(self):
+        self.narrow()
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+        item.update(tentative=False, estimated=True, duration_minutes=180)
+        event = self.events[day]
+        event.update(etag="changed", updated="2026-12-29T12:58:37Z",
+                     start={"dateTime": day + "T13:00:00Z"}, end={"dateTime": day + "T15:00:00Z"},
+                     organizer={"self": True, "email": plans.PRIVATE}, status="confirmed",
+                     description="Keep my note")
+        self.now = datetime.fromisoformat("2026-12-29T15:00:00Z")
+        self.messages = [
+            dict(me=True, text="One or half one?", time="2026-12-29T14:00:00Z", new=False),
+            dict(me=False, text="Let's pencil in the latter", time="2026-12-29T14:05:00Z", new=True),
+            dict(me=True, text="Works for me", time="2026-12-29T14:06:00Z", new=True)]
+        details = dict(id=item["id"], start="13:30", provisional=True, reconcile=True,
+                       evidence=[dict(index=i, quote=m["text"]) for i, m in enumerate(self.messages)])
+        count = len(self.writes)
+        for invalid in (dict(details, reconcile=False), dict(details, place="New place"),
+                        dict(details, evidence=details["evidence"][1:2])):
+            self.run_scan({"logistics": invalid})
+        event["updated"] = "2026-12-29T14:07:00Z"
+        self.run_scan({"logistics": details})
+        event["updated"] = "2026-12-29T12:58:37Z"
+        with patch.object(plans, "duplicate", return_value=True):
+            self.run_scan({"logistics": details})
+        with patch.object(plans, "paused_plan", return_value={"group": item["group"]}):
+            self.run_scan({"logistics": details})
+        self.assertEqual(len(self.writes), count)
+        self.run_scan({"logistics": details})
+        self.run_scan({"logistics": details})
+        self.assertEqual(len(self.writes), count + 1)
+        self.assertEqual(event["start"]["dateTime"][11:16], "13:30")
+        self.assertEqual(event["end"]["dateTime"][11:16], "15:30")
+        self.assertEqual(event["description"], "Keep my note")
+        updated = self.state["plans"]["b30"][day]
+        self.assertEqual(updated["etag"], event["etag"])
+        self.assertEqual(updated["duration_minutes"], 120)
+        self.assertTrue(updated["estimated"])
+        self.assertFalse(updated["tentative"])
+
     def test_direct_etag_race(self):
         self.narrow()
         day = "2026-12-31"

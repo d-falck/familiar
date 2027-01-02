@@ -2,6 +2,7 @@
 are available to the classifier, which receives no tools or service keys.
 """
 import asyncio
+from copy import deepcopy
 import fcntl
 import hashlib
 import json
@@ -56,6 +57,9 @@ Decide whether Damon needs to block time. Leave everyday arrangements at home, o
 Tracked entries include settled meetings, including when the date is firm but the time is approximate. A current event may have been edited independently. Other calendar entries on offered days are context only. They can be Damon's own events, even if they have a question mark or were retimed by Iris. Never include them in release. Only tracked, editable holds are eligible. Use the tracked ID to identify it. For an already settled meeting, use logistics instead of options, even when the original date appears in the conversation. If the new exchange settles a start time or venue, return ONLY:
 {"logistics":{"id":"tracked event ID","start":"HH:MM or empty","end":"HH:MM or empty","place":"agreed meeting point or empty","evidence":[{"index":0,"quote":"exact words"}]}}
 Use only newly agreed details. Include the proposal and the response in evidence, with verbatim excerpts. Do not repeat the old date or require it in the new messages. A time agreed approximately is usable. Distinguish the meeting point from a later destination. A general area is not a meeting point when the participants are still choosing a station. Use the specific agreed place without inventing details. If a time is settled first, update it separately. Return null for details already reflected in the current event. Leave the end empty unless explicitly agreed. For a tentative suggestion, a different outing or a mere reminder return null. Do not use logistics to change dates or release alternatives.
+For an existing meeting, distinguish a mutually accepted provisional start from an unaccepted suggestion. If both sides are arranging around one time, use logistics with provisional=true when the time is still approximate or subject to confirmation. This keeps the date settled. Use provisional=false for a firm time. A conditional possibility, an unresolved choice, or a positive reaction about an unrelated topic is insufficient. Consider the full conversation, even when an intervening message concerns another participant. Include the exact time-bearing message, the selection and the response in evidence. Keep end and place empty unless independently settled.
+For an independently revised event, editable=false prohibits automatic replacement or release. A settled meeting may still have a new start agreed AFTER current.updated. Compare the whole current event with the tracked plan. If the same meeting clearly continues and the fresh agreement supersedes its earlier time, use logistics with reconcile=true, provisional=true or false, and the start only. Include both participants' exact words supporting the new time, in order, including its explicit time and the response. Keep the live duration and other details. Never reconcile a different plan, a conflicting or later edit, a reminder, a venue alone, a withdrawn proposal or an uncertain choice. The code will verify both revisions and the evidence. Never use a stale tracked start as the live time.
+Other conversations supplied as context_only are read-only. Use their history and current holds to recognise the same meeting across chats. Do not change, release or duplicate those events through this chat. A shared participant alone does not establish the same meeting.
 Only use a specific time if agreed for the selected plan, not for a discarded venue or option.
 Ignore past plans, cancellations, hypotheticals, calendar notifications, and unrelated conversations.
 Return null if uncertain. Otherwise return only JSON with an options array of one to five objects with these keys:
@@ -186,7 +190,7 @@ def already_seen(state, key, stamp, message_id):
             and state.get("beeper_ids", {}).get(key, message_id) == message_id)
 
 
-def beeper(state, since):
+def beeper(state, since, participants=None):
     """Discover activity without interpreting the preview. Keep Iris's own chats private."""
     chats = read_chat("/chats")
     for chat in chats:
@@ -197,6 +201,9 @@ def beeper(state, since):
                 or any(p.get("id") == IRIS_SENDER for p in chat.get("participants", {}).get("items", []))):
             continue
         key = "b" + chat["localChatID"]
+        if participants is not None:
+            participants[key] = {p["id"] for p in chat.get("participants", {}).get("items", [])
+                                 if p.get("id") and not p.get("isSelf") and not p.get("isNetworkBot")}
         stamp = preview["timestamp"]
         if datetime.fromisoformat(stamp) < since:
             continue
@@ -619,14 +626,33 @@ def exchange_digest(messages):
     return digest(json.dumps([{k: v for k, v in msg.items() if k != "new"} for msg in messages], sort_keys=True))
 
 
-def record(client, state, key, stamp, messages, source, now, lock=None):
+def record(client, state, key, stamp, messages, source, now, lock=None, participants=None):
     records = tracked(state, key)
     pause = paused_plan(key)
     pending = []
     if pause:
         pending.append(dict(pause, paused=True, editable=False))
     day_events = {}
-    for item in records.values():
+    reviewed = {}
+    # A group may continue a plan started in a direct chat. Give Sol the other
+    # conversation and its holds as context, keyed by verified participants.
+    # Only records from the active conversation can ever authorise a write.
+    related = []
+    if participants and key in participants:
+        for other, members in participants.items():
+            if other == key or not members.intersection(participants[key]):
+                continue
+            items = [item for item in tracked(state, other).values()
+                     if not item.get("released") and item["day"] >= str(now.date())]
+            if not items:
+                continue
+            try:
+                _, _, history = conversation(client, other, {"id": None, "stamp": ""})
+            except (OSError, ValueError, KeyError):
+                trace("related_unavailable")
+                continue
+            related.extend((item, history) for item in items)
+    for item, history in [(item, None) for item in records.values()] + related:
         if item.get("released") or item["day"] < str(now.date()):
             continue
         view = {k: item.get(k) for k in ("id", "day", "title", "scope", "proposal", "start", "time_quote",
@@ -657,13 +683,20 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
                 view["other_calendar_entries"] = others
             view["current"] = None if not event else {
                 k: event.get(k) for k in ("summary", "start", "end", "location", "description")}
-            view["editable"] = bool(event and unchanged_hold(event, item, key))
+            view["editable"] = bool(history is None and event and unchanged_hold(event, item, key))
+            if event and not view["editable"] and item.get("tentative") is False:
+                view["current"]["updated"] = event.get("updated")
+                view["current"]["event"] = event
+                if history is None:
+                    reviewed[item["id"]] = (item["etag"], deepcopy(event))
+        if history is not None:
+            view.update(context_only=True, conversation=history)
         pending.append(view)
     trace("context", count=len(messages), new=sum(m.get("new") is True for m in messages),
           holds=len(pending), editable=sum(bool(item.get("editable")) for item in pending))
     # Keep the decision across a calendar failure, but never apply it to a changed exchange.
     cache = state.setdefault("decisions", {})
-    fingerprint = digest(json.dumps([stamp, messages, pause], sort_keys=True))
+    fingerprint = digest(json.dumps([stamp, messages, pause, reviewed, related], sort_keys=True))
     if cache.get(key, {}).get("fingerprint") != fingerprint:
         # A subscription call may take a minute. Let direct edits proceed
         # and retry against fresh context if this plan changed meanwhile.
@@ -706,7 +739,7 @@ def record(client, state, key, stamp, messages, source, now, lock=None):
         return reject("decision_shape")
     if "logistics" in result:
         trace("logistics")
-        update_logistics(client, state, key, messages, result["logistics"], now)
+        update_logistics(client, state, key, messages, result["logistics"], now, reviewed)
         return
     options = result.get("options", [result])
     if not isinstance(options, list) or not 1 <= len(options) <= MAX_OPTIONS:
@@ -843,7 +876,7 @@ def bind_options(records, options, messages, group, pause=None):
     return True
 
 
-def update_logistics(client, state, key, messages, details, now):
+def update_logistics(client, state, key, messages, details, now, reviewed=None):
     if not isinstance(details, dict):
         return reject("logistics_shape")
     matches = [item for item in tracked(state, key).values()
@@ -874,12 +907,35 @@ def update_logistics(client, state, key, messages, details, now):
         return reject("logistics_account")
     if end and not start and not item.get("start"):
         return reject("logistics_start")
+    provisional = details.get("provisional", False)
+    reconcile = details.get("reconcile", False)
+    if type(provisional) is not bool or type(reconcile) is not bool or (provisional and not start):
+        return reject("logistics_format")
+    revision = None
+    if reconcile:
+        revision = (reviewed or {}).get(item["id"])
+        if not revision or not start or end or place or work or paused_plan(key):
+            return reject("revision_scope")
+        old_etag, snapshot = revision
+        if (old_etag != item["etag"] or not snapshot.get("updated") or not snapshot.get("etag")
+                or snapshot.get("status") != "confirmed" or "dateTime" not in snapshot["start"]
+                or snapshot.get("summary", "").rstrip("?") != item["title"]
+                or snapshot.get("location", "") != item.get("place", "")):
+            return reject("revision_identity")
+        indices = [link["index"] for link in evidence]
+        if indices != sorted(set(indices)) or messages[latest].get("new") is False:
+            return reject("revision_evidence")
+        updated = datetime.fromisoformat(snapshot["updated"])
+        if ({messages[i]["me"] for i in indices} != {True, False}
+                or any(datetime.fromisoformat(messages[i]["time"]) <= updated for i in indices)):
+            return reject("revision_chronology")
     plan = dict(item, start=start, end=end, place=place, evidence=latest)
-    apply_option(client, state, key, plan, messages, now, work, item["group"], logistics=True)
+    apply_option(client, state, key, plan, messages, now, work, item["group"], logistics=True,
+                 revision=revision, provisional=provisional)
 
 
 def apply_option(client, state, key, plan, messages, now, use_work, group, logistics=False,
-                 confirmed_after_pause=None):
+                 confirmed_after_pause=None, revision=None, provisional=False):
     day = date.fromisoformat(plan["day"])
     tentative = plan["tentative"]
     scope = plan["scope"]
@@ -941,7 +997,18 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
             return reject("ownership")
         if not previous or previous.get("released") or not previous.get("etag"):
             return reject("untracked")
-        if not unchanged_hold(event, previous, key):
+        if revision:
+            old_etag, snapshot = revision
+            if (old_etag != previous["etag"] or not unchanged_hold(event, dict(previous, etag=snapshot["etag"]), key)
+                    or event != snapshot or paused_plan(key)):
+                return reject("revision_conflict")
+            previous = dict(previous)
+            _reviewed_revision(previous, event, snapshot, target)
+            if duplicate(messages, now, plan, [(cal, other) for cal, other in events
+                                                if other["id"] != event["id"] and other["id"] not in siblings]):
+                return reject("duplicate")
+            trace("revision_reviewed")
+        elif not unchanged_hold(event, previous, key):
             return reject("revision")
         if tentative and not previous.get("tentative"):
             return reject("settled")
@@ -970,9 +1037,11 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
                 finish = begin + timedelta(minutes=previous["duration_minutes"]) if previous.get("duration_minutes") else existing_end
             if not begin < finish <= begin + timedelta(hours=12):
                 return reject("duration_bounds")
+        if provisional:
+            estimated = True
         hold = tentative or estimated
         title = plan["title"] + ("?" if hold else "")
-        if logistics and not plan["start"]:
+        if revision or (logistics and not plan["start"]):
             title = event["summary"]
         changes = {}
         if title != event["summary"]:
@@ -983,6 +1052,8 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
             changes.update(start={"dateTime": begin.isoformat()}, end={"dateTime": finish.isoformat()},
                            transparency="opaque")
         if not changes:
+            if revision:
+                return reject("unchanged")
             if previous["tentative"] != tentative or previous.get("estimated") != estimated:
                 date_settled = previous["tentative"] and not tentative
                 previous.update(tentative=tentative, estimated=estimated, hold=hold)
@@ -994,6 +1065,8 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
             else:
                 trace("unchanged")
             return not tentative
+        if revision and (paused_plan(key) or records[slot].get("etag") != old_etag):
+            return reject("revision_conflict")
         saved = _patch_event(client, target, event, changes, day, use_work)
         if not saved:
             return reject("patch_failed")
@@ -1421,10 +1494,11 @@ def scan(state, lock=None):
     # Checkpoint discovery before slow model calls. A failed item stays queued
     # independently of the next feed cursor and cannot block other conversations.
     queue = state.setdefault("queue", {})
+    participants = {}
     for name in ("Beeper", "Gmail"):
         since = datetime.fromisoformat(state[name]) - timedelta(minutes=10)
         try:
-            feed = beeper(state, since) if name == "Beeper" else gmail(client, state, since)
+            feed = beeper(state, since, participants) if name == "Beeper" else gmail(client, state, since)
             discovered = dict(feed)
             for key, activity in discovered.items():
                 if key in queue and queue[key].get("retried"):
@@ -1451,7 +1525,7 @@ def scan(state, lock=None):
                 else:
                     mark_activity(state, key, messages)
                     if record(client, state, key, stamp, messages, activity["source"],
-                              datetime.now(LONDON), lock):
+                              datetime.now(LONDON), lock, participants):
                         continue
                 state["seen"][key] = stamp
                 if key.startswith("b"):
