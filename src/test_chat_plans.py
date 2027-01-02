@@ -41,12 +41,15 @@ class CalendarOptions(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def classify(self, messages, now, pending):
+    def classify(self, messages, now, pending, comparison=None):
+        if comparison is not None:
+            return {"duplicate_ids": []}
         self.pending = pending
         return copy.deepcopy(self.result)
 
     def calendar(self, client, day, use_work):
-        return [(plans.PRIVATE, self.events[str(day)])] if str(day) in self.events else []
+        return [(plans.PRIVATE, event) for event in self.events.values()
+                if next(iter(event["start"].values()))[:10] == str(day)]
 
     def write(self, client, tool, **args):
         self.assertEqual(args["calendar_id"], plans.PRIVATE)
@@ -60,6 +63,8 @@ class CalendarOptions(unittest.TestCase):
             end = args.get("end_datetime", args.get("end_date"))
             field = "dateTime" if "start_datetime" in args else "date"
             day = start[:10]
+            if day in self.events:
+                day = "choice" + str(len(self.events))
             self.assertNotIn(day, self.events)
             event = {"id": day, "extendedProperties": args["extended_properties"]}
         else:
@@ -99,6 +104,98 @@ class CalendarOptions(unittest.TestCase):
         self.run_scan({"options": [selected], "resolution": {
             "basis": "explicit", "index": len(self.messages) - 1, "support": 2, "support_quote": self.messages[2]["text"],
             "quote": text, "release": ["2026-12-31", "2027-01-02"]}})
+
+    def same_day(self):
+        self.messages[2]["text"] = "1st, 3:30-4:30pm or 5-6pm?"
+        options = [dict(self.options[2], start=start, end=end, time_quote=quote)
+                   for start, end, quote in [("15:30", "16:30", "3:30-4:30pm"), ("17:00", "18:00", "5-6pm")]]
+        self.run_scan({"options": options})
+        return options
+
+    def test_add_second_time_in_followup(self):
+        self.messages[2]["text"] = "1st at 3:30-4:30pm?"
+        first = dict(self.options[2], start="15:30", end="16:30", time_quote="3:30-4:30pm")
+        self.run_scan(first)
+        group = self.state["plans"]["b30"]["2027-01-01"]["group"]
+        self.messages.append({"me": True, "text": "1st at 5-6pm also works", "time": "2026-12-28T19:10:00+00:00"})
+        later = dict(first, accept=3, evidence=3, start="17:00", end="18:00", time_quote="5-6pm")
+        self.run_scan({"options": [later], "group": group})
+        self.assertEqual(len(self.events), 2)
+        self.assertEqual(len(self.writes), 2)
+        self.run_scan({"options": [first, later], "group": group})
+        self.assertEqual(len(self.writes), 2)
+
+    def test_same_day_selection_and_replay(self):
+        options = self.same_day()
+        self.run_scan({"options": options[::-1]})
+        self.assertEqual(len(self.writes), 2)
+        self.assertEqual(len(self.state["outbox"]), 2)
+        first, second = self.events.values()
+        self.assertNotEqual(first["extendedProperties"], second["extendedProperties"])
+        self.assertEqual(first["end"]["dateTime"][11:16], "16:30")
+        self.assertEqual(second["end"]["dateTime"][11:16], "18:00")
+        with patch.object(plans, "Composio", return_value=self.client):
+            for note in self.state["outbox"]:
+                self.assertTrue(plans.notice_current(self.state, note))
+        self.messages.append({"me": False, "text": "The second works!", "time": "2026-12-28T19:10:00+00:00"})
+        decision = {"options": [dict(options[1], tentative=False, option_id=second["id"])],
+                    "resolution": {"basis": "explicit", "index": 3, "support": 2,
+                                   "support_quote": self.messages[2]["text"], "quote": self.messages[3]["text"],
+                                   "release": [first["id"]]}}
+        self.run_scan(decision)
+        self.assertEqual(list(self.events.values()), [second])
+        self.assertEqual(second["summary"], self.options[2]["title"])
+        self.assertIn("15:30", self.state["outbox"][-1])
+        self.run_scan({"options": options})
+        self.assertEqual(len(self.writes), 4)
+
+    def test_same_day_protect_independent_change(self):
+        options = self.same_day()
+        first, second = self.events.values()
+        first["etag"] = "edited"
+        self.messages.append({"me": False, "text": "Later is good", "time": "2026-12-28T19:10:00+00:00"})
+        self.run_scan({"options": [dict(options[1], tentative=False, option_id=second["id"])],
+                       "resolution": {"basis": "explicit", "index": 3, "support": 2,
+                                      "support_quote": self.messages[2]["text"], "quote": self.messages[3]["text"],
+                                      "release": [first["id"]]}})
+        self.assertEqual(len(self.writes), 3)
+        self.assertEqual(first["etag"], "edited")
+        self.assertEqual(second["summary"], self.options[2]["title"])
+
+    def test_same_day_direct_edit(self):
+        self.same_day()
+        first, second = self.events.values()
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"):
+            with patch.object(plans, "save", self.real_save):
+                plans.save(self.state)
+                updated = plans.edit_tracked(self.client, "b30", "2027-01-01", second["id"],
+                                             second["etag"], start="17:15", duration_minutes=45)
+                self.assertEqual(updated["start"], "17:15")
+                self.assertEqual(first["start"]["dateTime"][11:16], "15:30")
+                self.assertTrue(plans.unchanged_hold(second, updated, "b30"))
+                self.assertEqual(second["end"]["dateTime"][11:16], "18:00")
+                self.assertEqual(len(self.writes), 3)
+
+    def test_same_day_ambiguous_and_missing_evidence(self):
+        self.messages[2]["text"] = "1st, 3:30-4:30pm or 5-6pm?"
+        option = dict(self.options[2], start="15:30", end="16:30", time_quote="3:30-4:30pm")
+        self.run_scan({"options": [option, dict(option, start="17:00", end="18:00")]})
+        self.run_scan({"options": [option, dict(option, start="", time_quote="5-6pm")]})
+        self.assertFalse(self.writes)
+
+    def test_manual_pause_requires_separate_arrangement(self):
+        pause = {"group": "paused", "proposal": self.messages[1]["time"], "day": "2026-12-31"}
+        with patch.object(plans, "paused_plan", return_value=pause):
+            self.run_scan(self.options[1])
+            self.assertTrue(self.pending[0]["paused"])
+            self.run_scan(self.options[2])
+            self.run_scan(dict(self.options[1], independent_of="paused"))
+            self.assertFalse(self.writes)
+            self.state["plans"]["b30"] = {"2027-01-01": dict(self.options[2], id="removed",
+                released=True, proposal=pause["proposal"], group="paused")}
+            self.run_scan(dict(self.options[2], start="12:00", independent_of="paused"))
+            self.assertEqual(len(self.writes), 1)
+            self.assertTrue(self.state["plans"]["b30"]["2027-01-01"]["released"])
 
     def test_separate_options_and_replay(self):
         self.run_scan({"options": self.options[:2]})
