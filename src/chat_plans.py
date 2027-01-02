@@ -473,7 +473,7 @@ def update_preference(client, state, key, messages, pending, preference, now):
     if note in description:
         return reject("preference_unchanged")
     description = description + "\n\n" + note if description else note
-    saved = patch_hold(client, target, event, {"description": description}, date_value, work)
+    saved = _patch_event(client, target, event, {"description": description}, date_value, work)
     if not saved:
         return reject("preference_patch")
     item.update(etag=saved["etag"], preferred_at=message["time"])
@@ -771,7 +771,7 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
             else:
                 trace("unchanged")
             return not tentative
-        saved = patch_hold(client, target, event, changes, day, use_work)
+        saved = _patch_event(client, target, event, changes, day, use_work)
         if not saved:
             return reject("patch_failed")
         action = "Updated"
@@ -818,6 +818,13 @@ def apply_option(client, state, key, plan, messages, now, use_work, group, logis
 
 
 def patch_hold(client, target, event, changes, day, use_work):
+    """For standalone events only. Tracked plans must commit their revision under lock."""
+    if "iris_plan" in event.get("extendedProperties", {}).get("private", {}):
+        raise ValueError("Use edit_tracked for Iris plans")
+    return _patch_event(client, target, event, changes, day, use_work)
+
+
+def _patch_event(client, target, event, changes, day, use_work):
     response = client.tools.proxy(
         endpoint=event_url(target, event["id"]), method="PATCH",
         connected_account_id=WORK_ACCOUNT if target == WORK else PERSONAL_ACCOUNT,
@@ -830,6 +837,9 @@ def patch_hold(client, target, event, changes, day, use_work):
         raise RuntimeError("Calendar update failed")
     saved = next(e for cal, e in calendar_events(client, day, use_work)
                  if cal == target and e["id"] == event["id"])
+    result = getattr(response, "data", None)
+    if isinstance(result, dict) and result.get("etag") and result["etag"] != saved.get("etag"):
+        raise ValueError("Calendar changed after update")
     if not saved.get("etag") or saved.get("attendees") or (
             saved.get("extendedProperties") != event.get("extendedProperties")):
         raise ValueError("Calendar update not verified")
@@ -846,27 +856,64 @@ def patch_hold(client, target, event, changes, day, use_work):
     return saved
 
 
+def _reviewed_revision(item, event, reviewed_event, target):
+    """Adopt only the exact owned event inspected before this authorised edit."""
+    owner = event.get("organizer", {})
+    if (event != reviewed_event or owner.get("self") is not True or owner.get("email") != target
+            or event.get("eventType", "default") != "default" or event.get("status") == "cancelled"):
+        raise ValueError("Reviewed event changed")
+    start, end = event["start"], event["end"]
+    if "dateTime" in start:
+        begin = datetime.fromisoformat(start["dateTime"]).astimezone(LONDON)
+        finish = datetime.fromisoformat(end["dateTime"]).astimezone(LONDON)
+        minutes, remainder = divmod((finish - begin).total_seconds(), 60)
+        if (begin.date().isoformat() != item["day"] or begin.second or begin.microsecond
+                or remainder or not 0 < minutes <= 720 or event.get("transparency", "opaque") != "opaque"):
+            raise ValueError("Unexpected reviewed time")
+        item.update(start=begin.strftime("%H:%M"), duration_minutes=int(minutes))
+    elif (start.get("date") == item["day"]
+          and end.get("date") == str(date.fromisoformat(item["day"]) + timedelta(days=1))):
+        item["start"] = ""
+        item.pop("duration_minutes", None)
+    else:
+        raise ValueError("Unexpected reviewed date")
+    item.update(etag=event["etag"], title=event["summary"].rstrip("?"), place=event.get("location", ""))
+
+
 def edit_tracked(client, key, day, event_id, etag, *, start=None, duration_minutes=None,
-                 estimated=None, title=None, place=None, description=None, remove=False):
-    """Direct, authorised same-day edits. Require the exact revision Damon saw."""
-    with locked_state() as (state, _):
+                 estimated=None, title=None, place=None, description=None, remove=False,
+                 tracked_etag=None, reviewed_event=None):
+    """Require the live revision. A mismatch requires the old revision and reviewed live snapshot."""
+    with locked_state() as (state, _), review(STATE, key):
         item = tracked(state, key)[day]
-        if item.get("released") or not etag or item.get("etag") != etag or item["id"] != event_id:
+        reconcile = tracked_etag is not None or reviewed_event is not None
+        expected = tracked_etag if reconcile else etag
+        if (item.get("released") or not etag or not expected or item.get("etag") != expected
+                or item["id"] != event_id or item["day"] != day
+                or (reconcile and (remove or etag == expected or reviewed_event is None))):
+            trace("direct_tracker_conflict")
             raise ValueError("Tracked plan changed")
         date_value = date.fromisoformat(day)
         work = item["scope"] == "work"
         if item["scope"] not in ("work", "personal") or (work and not work_connected(client)):
             raise ValueError("Calendar unavailable")
         target = WORK if work else PRIVATE
-        matches = [e for cal, e in calendar_events(client, date_value, work)
-                   if cal == target and e["id"] == event_id]
-        if len(matches) != 1 or not unchanged_hold(matches[0], item, key):
+        marker = digest(key + day)
+        matches = [(cal, e) for cal, e in calendar_events(client, date_value, work)
+                   if e["id"] == event_id
+                   or e.get("extendedProperties", {}).get("private", {}).get("iris_plan") == marker]
+        if (len(matches) != 1 or matches[0][0] != target
+                or not unchanged_hold(matches[0][1], dict(item, etag=etag), key)):
+            trace("direct_calendar_conflict")
             raise ValueError("Calendar changed")
-        event = matches[0]
+        event = matches[0][1]
+        if reconcile:
+            _reviewed_revision(item, event, reviewed_event, target)
         if remove:
             if delete_hold(client, target, event, date_value, work):
                 item["released"] = True
                 save(state)
+                trace("direct_removed")
                 return item
             raise ValueError("Calendar changed")
         changes = {}
@@ -889,10 +936,11 @@ def edit_tracked(client, key, day, event_id, etag, *, start=None, duration_minut
             finish = begin + timedelta(minutes=duration_minutes)
             changes.update(start={"dateTime": begin.isoformat()}, end={"dateTime": finish.isoformat()},
                            transparency="opaque")
-        if not changes:
+        if not changes and not reconcile:
             raise ValueError("No changes requested")
-        saved = patch_hold(client, target, event, changes, date_value, work)
+        saved = _patch_event(client, target, event, changes, date_value, work) if changes else event
         if not saved:
+            trace("direct_calendar_conflict")
             raise ValueError("Calendar changed")
         if estimated is not None:
             item["estimated"] = estimated
@@ -905,6 +953,7 @@ def edit_tracked(client, key, day, event_id, etag, *, start=None, duration_minut
         if "dateTime" in saved["start"]:
             item["start"] = datetime.fromisoformat(saved["start"]["dateTime"]).astimezone(LONDON).strftime("%H:%M")
         save(state)
+        trace("direct_reconciled" if reconcile else "direct_updated")
         return item
 
 

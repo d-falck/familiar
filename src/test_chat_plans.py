@@ -448,6 +448,82 @@ class CalendarOptions(unittest.TestCase):
                 plans.edit_tracked(self.client, "b30", day, item["id"], item["etag"], duration_minutes=240)
             self.assertEqual(json.loads(plans.STATE.read_text()), self.state)
 
+    def test_intervening_revision_after_patch_is_not_adopted(self):
+        self.narrow()
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+
+        def concurrent_edit(**args):
+            self.proxy(**args)
+            event = self.events[day]
+            response = SimpleNamespace(status=200, data={"etag": event["etag"]})
+            event.update(etag="other", reminders={"useDefault": False})
+            return response
+
+        self.client.tools.proxy = concurrent_edit
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"):
+            self.real_save(self.state)
+            with self.assertRaisesRegex(ValueError, "changed after update"):
+                plans.edit_tracked(self.client, "b30", day, item["id"], item["etag"], duration_minutes=240)
+            self.assertEqual(json.loads(plans.STATE.read_text()), self.state)
+
+    def test_reviewed_direct_edit(self):
+        self.run_scan({"options": [self.options[0]]})
+        day = "2027-01-02"
+        item = self.state["plans"]["b30"][day]
+        event = self.events[day]
+        event.update(etag="different", organizer={"self": True, "email": plans.PRIVATE},
+                     summary="Meet Anish", location="Station", description="Keep this",
+                     start={"dateTime": day + "T20:30:00Z"}, end={"dateTime": day + "T22:30:00Z"},
+                     transparency="opaque")
+        args = (self.client, "b30", day, item["id"], event["etag"])
+        reviewed = dict(tracked_etag=item["etag"], reviewed_event=copy.deepcopy(event))
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"), \
+                patch.object(plans, "save", self.real_save):
+            plans.save(self.state)
+            for changes in ({}, {"tracked_etag": "wrong"}, {"reviewed_event": {}}, {"remove": True}):
+                with self.assertRaises(ValueError):
+                    plans.edit_tracked(*args, **(dict(reviewed, **changes) if changes else {}))
+            with self.assertRaises(ValueError):
+                plans.patch_hold(self.client, plans.PRIVATE, event, {}, plans.date.fromisoformat(day), False)
+            for changes in ({"etag": "newer"}, {"location": "Elsewhere"}, {"attendees": [{}]},
+                            {"organizer": {"self": False}}, {"recurringEventId": "series"}):
+                event.update(changes)
+                with self.assertRaises(ValueError):
+                    plans.edit_tracked(*args, **reviewed, start="21:00")
+                event.clear()
+                event.update(copy.deepcopy(reviewed["reviewed_event"]))
+            self.assertEqual(json.loads(plans.STATE.read_text()), self.state)
+            self.assertEqual(len(self.writes), 1)
+            saved = plans.edit_tracked(*args, **reviewed, start="21:00", estimated=False)
+            self.assertEqual(len(self.writes), 2)
+            self.assertEqual(saved, json.loads(plans.STATE.read_text())["plans"]["b30"][day])
+            self.assertEqual((saved["start"], saved["duration_minutes"], saved["place"]), ("21:00", 120, "Station"))
+            self.assertEqual(event["description"], "Keep this")
+            self.assertEqual(event["end"]["dateTime"], day + "T23:00:00+00:00")
+            self.assertEqual(saved["etag"], event["etag"])
+            with self.assertRaises(ValueError):
+                plans.edit_tracked(*args, **reviewed, start="21:00")
+            self.assertEqual(len(self.writes), 2)
+
+    def test_reviewed_revision_without_calendar_write(self):
+        self.narrow()
+        day = "2026-12-31"
+        item = self.state["plans"]["b30"][day]
+        event = self.events[day]
+        event.update(etag="later", organizer={"self": True, "email": plans.PRIVATE},
+                     start={"dateTime": day + "T15:15:00Z"}, end={"dateTime": day + "T18:30:00Z"})
+        with tempfile.TemporaryDirectory() as folder, patch.object(plans, "STATE", Path(folder) / "state.json"), \
+                patch.object(plans, "save", self.real_save):
+            plans.save(self.state)
+            before = len(self.writes)
+            saved = plans.edit_tracked(self.client, "b30", day, item["id"], event["etag"],
+                                       tracked_etag=item["etag"], reviewed_event=copy.deepcopy(event))
+            self.assertEqual(before, len(self.writes))
+            self.assertEqual((saved["start"], saved["duration_minutes"]), ("15:15", 195))
+            self.assertTrue(saved["tentative"])
+            self.assertEqual(saved, json.loads(plans.STATE.read_text())["plans"]["b30"][day])
+
     def test_out_of_office_is_metadata(self):
         event = dict(summary="Away", start={"dateTime": "2026-12-31T12:00:00Z"}, eventType="outOfOffice")
         self.assertFalse(plans.blocks_time(event))
